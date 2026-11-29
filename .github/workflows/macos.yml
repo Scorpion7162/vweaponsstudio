@@ -1,0 +1,68 @@
+name: macOS build
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Set up Rust and Metal
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt
+          xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
+      - name: Verify and build
+        run: |
+          cargo +stable fmt --all -- --check
+          cargo +stable test --locked --workspace
+          cargo +stable build --locked --release -p vweapons-app
+      - name: Package macOS application
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          app='dist/vWeapons Studio.app'
+          mkdir -p "$app/Contents/MacOS"
+          cp target/release/vweapons-studio "$app/Contents/MacOS/"
+          version=$(target/release/vweapons-studio --version | awk '{print $NF}')
+          test "$(lipo -archs "$app/Contents/MacOS/vweapons-studio")" = "$ARCH"
+          cat > "$app/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleIdentifier</key><string>com.vweaponsstudio.app</string>
+            <key>CFBundleName</key><string>vWeapons Studio</string>
+            <key>CFBundleExecutable</key><string>vweapons-studio</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>$version</string>
+            <key>CFBundleVersion</key><string>$version</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "$app/Contents/Info.plist"
+          codesign --force --sign - "$app"
+          codesign --verify --strict "$app"
+          ditto -c -k --keepParent "$app" "dist/vweapons-studio-v$version-macos-$ARCH.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vweapons-studio-macos-${{ matrix.arch }}
+          path: dist/*.zip
+          if-no-files-found: error

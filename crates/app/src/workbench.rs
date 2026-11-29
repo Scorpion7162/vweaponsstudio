@@ -17,7 +17,21 @@ const FG: u32 = 0xf4f4f5;
 const MUTED: u32 = 0xa1a1aa;
 const HOVER: u32 = 0x222225;
 const ACCENT: u32 = 0xf97316;
-const MONO: &str = "Cascadia Mono";
+const MONO: &str = if cfg!(target_os = "macos") {
+    "Menlo"
+} else {
+    "Cascadia Mono"
+};
+const UI_FONT: &str = if cfg!(target_os = "macos") {
+    "Helvetica Neue"
+} else {
+    "Segoe UI"
+};
+const SHORTCUT_KEY: &str = if cfg!(target_os = "macos") {
+    "Cmd"
+} else {
+    "Ctrl"
+};
 
 thread_local! {
     static PALETTE: std::cell::Cell<(preferences::Theme, u32)> =
@@ -461,24 +475,24 @@ impl Editor {
                     },
                     cx,
                 )),
-            Menu::Edit => {
-                div()
-                    .child(control("focus-filter", "Filter weapons   Ctrl+F").on_click(
+            Menu::Edit => div()
+                .child(
+                    control("focus-filter", format!("Filter weapons   {SHORTCUT_KEY}+F")).on_click(
                         cx.listener(|this, _, window, cx| {
                             this.menu = None;
                             window.focus(&this.filter_focus);
                             cx.notify();
                         }),
-                    ))
-                    .child(
-                        control("copy-id", "Copy selected IDs").on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.menu = None;
-                                this.copy_entry_values(false, cx);
-                            },
-                        )),
-                    )
-            }
+                    ),
+                )
+                .child(
+                    control("copy-id", "Copy selected IDs").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.menu = None;
+                            this.copy_entry_values(false, cx);
+                        },
+                    )),
+                ),
             Menu::Help => div()
                 .p_2()
                 .text_size(px(12.))
@@ -488,11 +502,11 @@ impl Editor {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(concat!("vWeapons Studio ", env!("CARGO_PKG_VERSION"))),
                 )
-                .child("Ctrl+S   Save project")
-                .child(div().child("Ctrl+E   Export menu"))
-                .child(div().child("Ctrl+F   Filter resources"))
+                .child(format!("{SHORTCUT_KEY}+S   Save project"))
+                .child(div().child(format!("{SHORTCUT_KEY}+E   Export menu")))
+                .child(div().child(format!("{SHORTCUT_KEY}+F   Filter resources")))
                 .child(div().child("F11   Fullscreen"))
-                .child(div().child("Ctrl+click   Select multiple entries")),
+                .child(div().child(format!("{SHORTCUT_KEY}+click   Select multiple entries"))),
             Menu::Resources => div().child(heading("RESOURCES FOUND")).child(
                 div()
                     .id("found-resources")
@@ -603,8 +617,9 @@ impl Editor {
             .gap_1()
             .flex_shrink_0()
             .bg(rgb(theme_color(CHROME)))
-            .border_b_1()
-            .border_color(rgb(theme_color(LINE)))
+            .when(self.project.is_some(), |chrome| {
+                chrome.border_b_1().border_color(rgb(theme_color(LINE)))
+            })
             .child(
                 div()
                     .px_2()
@@ -749,17 +764,8 @@ impl Editor {
             .min_w_0()
             .rounded_lg()
             .overflow_hidden()
-            .border_1()
-            .border_color(rgb(theme_color(LINE)))
             .bg(rgb(theme_color(SIDEBAR)))
-            .child(
-                div()
-                    .px_4()
-                    .py_3()
-                    .border_b_1()
-                    .border_color(rgb(theme_color(LINE)))
-                    .child(heading("RECENT PROJECTS")),
-            );
+            .child(div().px_4().py_3().child(heading("RECENT PROJECTS")));
         let projects = self.recents.as_deref().unwrap_or_default();
         if projects.is_empty() {
             let message = if self.recents.is_none() {
@@ -836,17 +842,9 @@ impl Editor {
         let mut start = div()
             .flex_1()
             .min_w_0()
+            .rounded_lg()
             .bg(rgb(theme_color(SIDEBAR)))
-            .border_1()
-            .border_color(rgb(theme_color(LINE)))
-            .child(
-                div()
-                    .px_4()
-                    .py_3()
-                    .border_b_1()
-                    .border_color(rgb(theme_color(LINE)))
-                    .child(heading("QUICK START")),
-            );
+            .child(div().px_4().py_3().child(heading("QUICK START")));
         for (glyph, title, detail, command) in [
             (
                 "add",
@@ -887,8 +885,6 @@ impl Editor {
                             .justify_center()
                             .rounded_md()
                             .bg(rgb(theme_color(INPUT)))
-                            .border_1()
-                            .border_color(rgb(theme_color(LINE)))
                             .child(icon(glyph)),
                     )
                     .child(
@@ -1415,7 +1411,7 @@ impl Editor {
                                 div()
                                     .text_size(px(10.))
                                     .text_color(rgb(theme_color(MUTED)))
-                                    .child("Ctrl+F"),
+                                    .child(format!("{SHORTCUT_KEY}+F")),
                             )
                         })
                         .when(!self.weapon_filter.is_empty(), |field| {
@@ -1838,13 +1834,19 @@ impl Editor {
                 )))
             })
             .child(
-                control("reveal-entry", "Reveal assets in Explorer").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.entry_menu = None;
-                        let result = this.reveal_entry_asset();
-                        this.report(result, cx);
+                control(
+                    "reveal-entry",
+                    if cfg!(target_os = "macos") {
+                        "Reveal assets in Finder"
+                    } else {
+                        "Reveal assets in Explorer"
                     },
-                )),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.entry_menu = None;
+                    let result = this.reveal_entry_asset();
+                    this.report(result, cx);
+                })),
             );
         deferred(
             anchored()
@@ -1975,7 +1977,7 @@ impl Editor {
                 }),
             )
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                if event.modifiers().control {
+                if shortcut_modifier(&event.modifiers()) {
                     if this.selected_entries.is_empty() {
                         this.selected_entries
                             .insert((this.components, this.selected));
@@ -2964,7 +2966,7 @@ impl Render for Editor {
             .bg(rgb(theme_color(CANVAS)))
             .text_color(rgb(theme_color(FG)))
             .text_size(px(13.))
-            .font_family("Segoe UI")
+            .font_family(UI_FONT)
             .child(self.toolbar(window, compact_toolbar, cx))
             .when(compact_toolbar && self.project.is_some(), |view| {
                 view.child(
@@ -2986,8 +2988,9 @@ impl Render for Editor {
             .gap_4()
             .items_center()
             .bg(rgb(theme_color(CHROME)))
-            .border_t_1()
-            .border_color(rgb(theme_color(LINE)))
+            .when(self.project.is_some(), |chrome| {
+                chrome.border_t_1().border_color(rgb(theme_color(LINE)))
+            })
             .text_size(px(11.))
             .text_color(rgb(theme_color(MUTED)));
         if let Some((path, project)) = &self.project {
@@ -3000,7 +3003,10 @@ impl Render for Editor {
                         .child(display_path(path)),
                 )
                 .child(div().truncate().child(if self.edit.is_some() {
-                    format!("{} · Enter apply · Esc cancel · Ctrl+A clear", self.status)
+                    format!(
+                        "{} · Enter apply · Esc cancel · {SHORTCUT_KEY}+A clear",
+                        self.status
+                    )
                 } else {
                     self.status.clone()
                 }))
@@ -3041,7 +3047,7 @@ impl Render for Editor {
                     .into_any_element()
                 })
                 .child(weapon_count(project.weapons.len()))
-                .child("Ctrl+S Save   Ctrl+E Export");
+                .child(format!("{SHORTCUT_KEY}+S Save   {SHORTCUT_KEY}+E Export"));
         } else {
             status = status.child(self.status.clone());
         }

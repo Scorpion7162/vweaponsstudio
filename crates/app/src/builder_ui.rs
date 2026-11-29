@@ -240,7 +240,9 @@ impl Editor {
             .flex_col()
             .gap_3()
             .child(heading("EXTERNAL TOOLS & PATHS"))
-            .child(self.path_row("CodeWalker", prefs.codewalker_path(), 0, cx))
+            .when(cfg!(windows), |section| {
+                section.child(self.path_row("CodeWalker", prefs.codewalker_path(), 0, cx))
+            })
             .child(self.path_row(
                 "FXServer resources",
                 prefs.fxserver.clone().filter(|path| path.is_dir()),

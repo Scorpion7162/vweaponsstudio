@@ -265,7 +265,7 @@ impl Editor {
     }
 
     fn reveal_entry_asset(&mut self) -> Result<()> {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(windows, target_os = "macos"))]
         if let Some((folder, project)) = &self.project {
             let assets = if self.components {
                 project
@@ -284,8 +284,14 @@ impl Editor {
                     .map(|asset| folder.join("assets").join(asset))
                     .find(|path| path.is_file())
             }) {
+                #[cfg(windows)]
                 std::process::Command::new("explorer.exe")
                     .arg(format!("/select,{}", path.display()))
+                    .spawn()?;
+                #[cfg(target_os = "macos")]
+                std::process::Command::new("open")
+                    .arg("-R")
+                    .arg(path)
                     .spawn()?;
                 return Ok(());
             }
@@ -935,7 +941,7 @@ impl Editor {
             return;
         }
         let key = &event.keystroke;
-        if key.modifiers.control && (key.key == "," || key.key == "comma") {
+        if shortcut_modifier(&key.modifiers) && (key.key == "," || key.key == "comma") {
             self.settings_open = !self.settings_open;
             self.settings_edit = None;
             cx.notify();
@@ -976,7 +982,7 @@ impl Editor {
             cx.notify();
             return;
         }
-        if key.modifiers.control && key.key == "f" && self.project.is_some() {
+        if shortcut_modifier(&key.modifiers) && key.key == "f" && self.project.is_some() {
             window.focus(&self.filter_focus);
             cx.notify();
             return;
@@ -990,31 +996,31 @@ impl Editor {
                 "backspace" => {
                     self.weapon_filter.pop();
                 }
-                "a" if key.modifiers.control => self.weapon_filter.clear(),
-                "v" if key.modifiers.control => {
+                "a" if shortcut_modifier(&key.modifiers) => self.weapon_filter.clear(),
+                "v" if shortcut_modifier(&key.modifiers) => {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                         self.weapon_filter.push_str(text.trim());
                     }
                 }
-                _ if key.modifiers.control || key.modifiers.alt => {}
+                _ if shortcut_modifier(&key.modifiers) || key.modifiers.alt => {}
                 _ => {
                     if let Some(text) = &key.key_char {
                         self.weapon_filter.push_str(text);
                     }
                 }
             }
-            if !matches!(key.key.as_str(), "s" | "e") || !key.modifiers.control {
+            if !matches!(key.key.as_str(), "s" | "e") || !shortcut_modifier(&key.modifiers) {
                 self.weapon_scroll.scroll_to_item(0, ScrollStrategy::Top);
                 cx.notify();
                 return;
             }
         }
         let result = match key.key.as_str() {
-            "e" if key.modifiers.control && self.project.is_some() => {
+            "e" if shortcut_modifier(&key.modifiers) && self.project.is_some() => {
                 self.menu = Some(Menu::Export);
                 Ok(())
             }
-            "s" if key.modifiers.control && self.project.is_some() => {
+            "s" if shortcut_modifier(&key.modifiers) && self.project.is_some() => {
                 if self.edit.is_some() {
                     self.apply()
                 } else {
@@ -1047,11 +1053,11 @@ impl Editor {
                             }
                             self.replace_on_type = false;
                         }
-                        "a" if key.modifiers.control => {
+                        "a" if shortcut_modifier(&key.modifiers) => {
                             buffer.clear();
                             self.replace_on_type = false;
                         }
-                        "v" if key.modifiers.control => {
+                        "v" if shortcut_modifier(&key.modifiers) => {
                             if let Some(text) =
                                 cx.read_from_clipboard().and_then(|item| item.text())
                             {
@@ -1062,7 +1068,7 @@ impl Editor {
                                 buffer.push_str(&text);
                             }
                         }
-                        _ if !key.modifiers.control && !key.modifiers.alt => {
+                        _ if !shortcut_modifier(&key.modifiers) && !key.modifiers.alt => {
                             if let Some(text) = &key.key_char {
                                 if self.replace_on_type {
                                     buffer.clear();
@@ -1254,14 +1260,14 @@ fn edit_simple_buffer(buffer: &mut String, replace: &mut bool, key: &Keystroke, 
             }
             *replace = false;
         }
-        "a" if key.modifiers.control => {
+        "a" if shortcut_modifier(&key.modifiers) => {
             buffer.clear();
             *replace = false;
         }
         _ => {
-            let text = if key.modifiers.control && key.key == "v" {
+            let text = if shortcut_modifier(&key.modifiers) && key.key == "v" {
                 cx.read_from_clipboard().and_then(|item| item.text())
-            } else if !key.modifiers.control && !key.modifiers.alt {
+            } else if !shortcut_modifier(&key.modifiers) && !key.modifiers.alt {
                 key.key_char.clone()
             } else {
                 None
@@ -1276,7 +1282,20 @@ fn edit_simple_buffer(buffer: &mut String, replace: &mut bool, key: &Keystroke, 
         }
     }
 }
+fn shortcut_modifier(modifiers: &Modifiers) -> bool {
+    if cfg!(target_os = "macos") {
+        modifiers.platform
+    } else {
+        modifiers.control
+    }
+}
+
 fn recent_file() -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        return std::env::var_os("HOME").map(|home| {
+            PathBuf::from(home).join("Library/Application Support/vWeaponsStudio/recent.json")
+        });
+    }
     std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("XDG_DATA_HOME"))
         .map(|path| {
@@ -1382,6 +1401,7 @@ fn main() -> Result<()> {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(920.), px(550.))),
                 titlebar: Some(TitlebarOptions {
+                    title: Some("vWeapons Studio".into()),
                     appears_transparent: cfg!(target_os = "windows"),
                     ..Default::default()
                 }),

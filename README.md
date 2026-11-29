@@ -113,3 +113,15 @@ update `[workspace.package].version` in the root `Cargo.toml`, refresh and commi
 `v0.1.1`. Use a patch bump for fixes, a minor bump for compatible features, and
 a major bump for breaking changes after 1.0. The app shows its version in
 **Help**, in Windows executable metadata, and with `--version`.
+
+## macOS builds
+
+The macOS workflow builds native Apple Silicon (`arm64`) and Intel (`x86_64`)
+ZIPs. Download the matching artifact from GitHub Actions, unzip it, and open
+`vWeapons Studio.app`. The bundles are ad hoc signed and are not Apple-notarized.
+Use Command for editor shortcuts. Project recents and settings live in
+`~/Library/Application Support/vWeaponsStudio/`. Asset reveal opens Finder.
+CodeWalker integration is available in the Windows build.
+
+To build locally on macOS, install Rust and Xcode with its Metal toolchain, then
+run `cargo build --locked --release -p vweapons-app`.
