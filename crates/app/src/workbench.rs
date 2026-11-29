@@ -1876,16 +1876,19 @@ impl Editor {
             .h(px(34.))
             .px_3()
             .group("weapon-row")
-            .gap_1()
+            .gap_2()
             .text_size(px(if components { 13. } else { 14. }))
-            .child(icon(if components {
-                "mesh"
-            } else {
-                self.project
-                    .as_ref()
-                    .and_then(|(_, project)| project.weapons.get(index))
-                    .map_or("weapon", |entry| archetype_icon(sidebar_class(entry)))
-            }))
+            .child(
+                icon(if components {
+                    "mesh"
+                } else {
+                    self.project
+                        .as_ref()
+                        .and_then(|(_, project)| project.weapons.get(index))
+                        .map_or("weapon", |entry| archetype_icon(sidebar_class(entry)))
+                })
+                .size(px(if components { 14. } else { 16. })),
+            )
             .child(
                 div()
                     .flex_1()

@@ -1226,7 +1226,29 @@ impl Editor {
                     .gap_3()
                     .child(heading("WEAPON ID"))
                     .child(
-                        button("draft-id", "edit", draft.id.clone())
+                        bare_control("draft-id", "")
+                            .h(px(36.))
+                            .gap_2()
+                            .when(self.draft_edit, |field| field.cursor_text())
+                            .child(icon("edit"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .min_w_0()
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .child(div().truncate().child(draft.id.clone()))
+                                    .when(self.draft_edit, |value| {
+                                        value.child(
+                                            div()
+                                                .ml(px(1.))
+                                                .w(px(1.))
+                                                .h(px(17.))
+                                                .flex_shrink_0()
+                                                .bg(rgb(theme_color(ACCENT))),
+                                        )
+                                    }),
+                            )
                             .bg(rgb(theme_color(INPUT)))
                             .border_1()
                             .border_color(rgb(theme_color(if self.draft_edit {
