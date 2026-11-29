@@ -107,11 +107,12 @@ GitHub Actions tests and builds the Windows x64 application for pushes to
 checksum from the run's **Artifacts** section. Version tags such as `v0.1.0`
 also publish those files to GitHub Releases.
 
-The workspace uses [Semantic Versioning](https://semver.org/). To cut a release,
-update `[workspace.package].version` in the root `Cargo.toml`, refresh and commit
-`Cargo.lock`, then push an annotated tag matching the version, such as
-`v0.1.1`. Use a patch bump for fixes, a minor bump for compatible features, and
-a major bump for breaking changes after 1.0. The app shows its version in
+The workspace uses [Semantic Versioning](https://semver.org/). When app source,
+assets, or Cargo files change on `master`, the version workflow increments the
+patch version in Cargo.toml and Cargo.lock, commits and tags it, and starts the
+tagged Windows and macOS builds. The Windows workflow publishes the tagged
+release. macOS ZIPs are available as artifacts from the tagged macOS run.
+Docs-only changes do not bump the version. The app shows its version in
 **Help**, in Windows executable metadata, and with `--version`.
 
 ## macOS builds

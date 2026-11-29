@@ -348,6 +348,45 @@ fn toggle_maximised(window: &Window) {
     }
 }
 
+fn drag_titlebar(window: &mut Window) {
+    if window.is_fullscreen() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows::Win32::{
+            Foundation::{HWND, LPARAM, POINT, WPARAM},
+            UI::{
+                Input::KeyboardAndMouse::ReleaseCapture,
+                WindowsAndMessaging::{GetCursorPos, HTCAPTION, PostMessageW, WM_NCLBUTTONDOWN},
+            },
+        };
+        if let Ok(handle) = HasWindowHandle::window_handle(window) {
+            if let RawWindowHandle::Win32(handle) = handle.as_raw() {
+                let hwnd = HWND(handle.hwnd.get() as *mut _);
+                let mut cursor = POINT::default();
+                // Forward a client-area click to the native caption drag handler.
+                unsafe {
+                    if GetCursorPos(&mut cursor).is_ok() {
+                        let _ = ReleaseCapture();
+                        let packed =
+                            u32::from(cursor.x as u16) | (u32::from(cursor.y as u16) << 16);
+                        let _ = PostMessageW(
+                            Some(hwnd),
+                            WM_NCLBUTTONDOWN,
+                            WPARAM(HTCAPTION as usize),
+                            LPARAM(packed as isize),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    window.start_window_move();
+}
+
 fn divider() -> Div {
     div().w(px(1.)).h(px(18.)).mx_1().bg(rgb(theme_color(LINE)))
 }
@@ -627,6 +666,7 @@ impl Editor {
                     .flex()
                     .items_center()
                     .font_weight(FontWeight::SEMIBOLD)
+                    .on_mouse_down(MouseButton::Left, |_, window, _| drag_titlebar(window))
                     .window_control_area(WindowControlArea::Drag)
                     .child("vWeapons Studio"),
             );
@@ -637,6 +677,7 @@ impl Editor {
             div()
                 .flex_1()
                 .h_full()
+                .on_mouse_down(MouseButton::Left, |_, window, _| drag_titlebar(window))
                 .window_control_area(WindowControlArea::Drag),
         );
         if self.project.is_some() {

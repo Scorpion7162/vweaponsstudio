@@ -1,0 +1,58 @@
+name: Version release
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'crates/**'
+      - 'assets/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/version.yml'
+      - '.github/bump-version.py'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: version-master
+  cancel-in-progress: false
+
+jobs:
+  version:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Bump patch version and tag
+        id: bump
+        run: |
+          git fetch origin master --tags
+          head=$(git rev-parse origin/master)
+          if [ "$head" != "$GITHUB_SHA" ]; then
+            echo "A newer commit is already on master"
+            exit 0
+          fi
+          tag=$(git tag --points-at HEAD --list 'v[0-9]*' | head -n 1)
+          if [ -z "$tag" ]; then
+            tag=$(python3 .github/bump-version.py)
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add Cargo.toml Cargo.lock
+            git commit -m "Release $tag"
+            git tag -a "$tag" -m "vWeapons Studio $tag"
+            git push --atomic origin HEAD:refs/heads/master "refs/tags/$tag"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Start tagged builds
+        if: steps.bump.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.bump.outputs.tag }}
+        run: |
+          gh workflow run windows.yml --ref "$TAG"
+          gh workflow run macos.yml --ref "$TAG"
