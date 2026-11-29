@@ -1,0 +1,11 @@
+[workspace]
+members = ["crates/core", "crates/app"]
+default-members = ["crates/core"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+gpui = { git = "https://github.com/zed-industries/zed", rev = "fda162bf3d9a11d18e07cbf2b488829450135d34" }

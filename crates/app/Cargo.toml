@@ -1,0 +1,31 @@
+[package]
+name = "vweapons-app"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["gpui"]
+
+[dependencies]
+vweapons-core = { path = "../core" }
+gpui = { workspace = true, optional = true }
+
+rfd = "0.17"
+anyhow = "1"
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"
+tiny_http = "0.12"
+walkdir = "2"
+
+[[bin]]
+name = "vweapons-studio"
+path = "src/main.rs"
+required-features = ["gpui"]
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows = { version = "0.61", features = ["Win32_Graphics_DirectWrite", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+embed-resource = "3"

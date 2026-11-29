@@ -1,0 +1,244 @@
+mod builder;
+mod resource;
+mod textures;
+mod xml;
+mod ydr;
+pub use textures::{TextureCompression, TextureInfo};
+
+use anyhow::{Context, Result, ensure};
+pub use builder::Archetype;
+pub use resource::{BuildOptions, MetaFile, MetaKind, hash_name};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
+pub use xml::Node;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeaponEntry {
+    #[serde(default)]
+    pub patch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<Archetype>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_class: Option<Archetype>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_folder: Option<usize>,
+    pub info: Node,
+    pub assets: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeaponFolder {
+    pub name: String,
+    pub patch: bool,
+    pub class: Option<Archetype>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComponentEntry {
+    pub info: Node,
+    pub assets: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeaponTemplate {
+    pub id: String,
+    pub metadata: Vec<MetaFile>,
+}
+
+impl WeaponTemplate {
+    pub fn load(path: &Path) -> Result<Self> {
+        Ok(serde_json::from_slice(&fs::read(path)?)?)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeaponPackProject {
+    version: u32,
+    #[serde(default)]
+    source_layout: Option<Vec<resource::SourceLayout>>,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub author: String,
+    pub weapons: Vec<WeaponEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weapon_folders: Vec<WeaponFolder>,
+    pub components: Vec<ComponentEntry>,
+    pub assets: BTreeSet<String>,
+    pub metadata: Vec<MetaFile>,
+}
+
+impl WeaponPackProject {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            version: 1,
+            source_layout: None,
+            name: name.into(),
+            author: String::new(),
+            weapons: vec![],
+            weapon_folders: vec![],
+            components: vec![],
+            assets: BTreeSet::new(),
+            metadata: vec![],
+        }
+    }
+
+    pub fn summary(folder: &Path) -> Result<(String, usize)> {
+        #[derive(Deserialize)]
+        struct Summary {
+            version: u32,
+            name: String,
+            weapons: Vec<serde::de::IgnoredAny>,
+        }
+
+        let summary: Summary = serde_json::from_slice(&fs::read(folder.join("project.json"))?)?;
+        ensure!(
+            summary.version == 1,
+            "Unsupported project version {}",
+            summary.version
+        );
+        Ok((summary.name, summary.weapons.len()))
+    }
+    pub fn load(folder: &Path) -> Result<Self> {
+        let project: Self = serde_json::from_slice(&fs::read(folder.join("project.json"))?)?;
+        ensure!(
+            project.version == 1,
+            "Unsupported project version {}",
+            project.version
+        );
+        for asset in &project.assets {
+            asset_name(asset)?;
+        }
+        Ok(project)
+    }
+
+    pub fn save(&self, folder: &Path) -> Result<()> {
+        self.autosave(folder, 0)
+    }
+
+    pub fn autosave(&self, folder: &Path, retain: usize) -> Result<()> {
+        fs::create_dir_all(folder.join("assets"))?;
+        let manifest = folder.join("project.json");
+        let bytes = serde_json::to_vec(self)?;
+        if retain > 0 && manifest.is_file() {
+            let old = fs::read(&manifest)?;
+            if old == bytes {
+                return Ok(());
+            }
+            let backups = folder.join(".backups");
+            fs::create_dir_all(&backups)?;
+            for i in (2..=retain).rev() {
+                let previous = backups.join(format!("project-{}.json", i - 1));
+                if previous.is_file() {
+                    fs::rename(previous, backups.join(format!("project-{i}.json")))?;
+                }
+            }
+            atomic_write(&backups.join("project-1.json"), &old)?;
+        }
+        atomic_write(&manifest, &bytes)
+    }
+
+    pub fn replace_asset(&self, folder: &Path, target: &str, source: &Path) -> Result<()> {
+        asset_name(target)?;
+        ensure!(self.assets.contains(target), "Asset is not in this project");
+        let extension = source
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("");
+        ensure!(
+            target
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(extension)),
+            "Choose a replacement with the same file type"
+        );
+        let assets = folder.join("assets");
+        let mut staged = tempfile::NamedTempFile::new_in(&assets)?;
+        std::io::copy(&mut fs::File::open(source)?, &mut staged)?;
+        staged.as_file().sync_all()?;
+        staged.persist(assets.join(target))?;
+        Ok(())
+    }
+    pub fn add_asset(&mut self, folder: &Path, source: &Path) -> Result<String> {
+        let name = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("Expected a UTF-8 asset filename")?;
+        asset_name(name)?;
+        let assets = folder.join("assets");
+        fs::create_dir_all(&assets)?;
+        let mut staged = tempfile::NamedTempFile::new_in(&assets)?;
+        let destination = assets.join(name);
+        let existing = fs::read_dir(&assets)?
+            .filter_map(|entry| entry.ok())
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(name)
+            });
+        if let Some(existing) = existing {
+            ensure!(
+                existing.file_name() == name && fs::read(existing.path())? == fs::read(source)?,
+                "Conflicting asset {name}"
+            );
+        } else {
+            std::io::copy(&mut fs::File::open(source)?, &mut staged)?;
+            staged.persist_noclobber(destination)?;
+        }
+        self.assets.insert(name.into());
+        Ok(name.into())
+    }
+}
+
+pub(crate) fn asset_name(name: &str) -> Result<()> {
+    ensure!(
+        name.is_ascii()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-+".contains(&b))
+            && !name.starts_with('.')
+            && matches!(
+                name.rsplit_once('.')
+                    .map(|(_, ext)| ext.to_ascii_lowercase())
+                    .as_deref(),
+                Some("ydr" | "ytd")
+            ),
+        "Invalid asset filename {name}"
+    );
+    Ok(())
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut staged =
+        tempfile::NamedTempFile::new_in(path.parent().context("Missing parent directory")?)?;
+    staged.write_all(bytes)?;
+    staged.as_file().sync_all()?;
+    staged.persist(path)?;
+    Ok(())
+}
+
+pub fn recent_projects(file: &Path) -> Result<Vec<PathBuf>> {
+    match fs::read(file) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(err) => Err(err.into()),
+    }
+}
+
+pub fn remember_project(file: &Path, folder: &Path, limit: usize) -> Result<()> {
+    let folder = folder.canonicalize()?;
+    let mut recent = recent_projects(file)?;
+    recent.retain(|entry| entry != &folder);
+    recent.insert(0, folder);
+    recent.truncate(limit);
+    fs::create_dir_all(
+        file.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )?;
+    atomic_write(file, &serde_json::to_vec_pretty(&recent)?)
+}
