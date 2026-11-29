@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-flate2 = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 anyhow = "1"
 globset = "0.4"
 quick-xml = "0.40"

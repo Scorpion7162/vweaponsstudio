@@ -2,12 +2,10 @@ use super::*;
 use preferences::{Field, Theme};
 
 fn card() -> Div {
-    div()
+    surface()
         .p_4()
-        .rounded_lg()
-        .bg(rgb(theme_color(SIDEBAR)))
         .border_1()
-        .border_color(rgb(theme_color(LINE)))
+        .border_color(rgb(theme_color(HAIRLINE)))
 }
 
 fn button(
@@ -348,12 +346,7 @@ impl Editor {
                             },
                         )),
                     )
-                    .child(
-                        div()
-                            .text_size(px(26.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Settings"),
-                    )
+                    .child(page_title("Settings"))
                     .child(appearance)
                     .child(paths)
                     .child(automation)
@@ -484,9 +477,21 @@ impl Editor {
         stat: Stat,
         ordinal: usize,
         reference: f64,
-        preset: Archetype,
+        preset_label: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if stat.rpm && entry.field("Group") == "GROUP_THROWN" {
+            return div()
+                .text_color(rgb(theme_color(MUTED)))
+                .child("Throw timing follows the animation.")
+                .into_any_element();
+        }
+        if stat.rpm && entry.field("FireType") == "MELEE" {
+            return div()
+                .text_color(rgb(theme_color(MUTED)))
+                .child("Swing timing follows the melee animation.")
+                .into_any_element();
+        }
         let Some((path, attribute, stored)) = stat.locate(entry) else {
             return div()
                 .flex()
@@ -603,7 +608,7 @@ impl Editor {
         .max_w(px(260.))
         .min_w(px(32.));
         let delta = if displayed < 0. && stat.label == "Reload time" {
-            format!("— vs {}", preset.label())
+            format!("— vs {}", preset_label)
         } else {
             let change = displayed - reference;
             format!(
@@ -614,7 +619,7 @@ impl Editor {
                 } else {
                     number(change)
                 },
-                preset.label()
+                preset_label
             )
         };
         div()
@@ -745,7 +750,14 @@ impl Editor {
                             .child(entry.field("Model").to_owned()),
                     ),
             );
-        let base = preset.stats();
+        let specific_base = self.project.as_ref().and_then(|(_, project)| {
+            project
+                .weapons
+                .get(self.selected)
+                .and_then(|entry| entry.base_weapon)
+        });
+        let base = specific_base.map_or_else(|| preset.stats(), BaseWeapon::stats);
+        let preset_label = specific_base.map_or_else(|| preset.label(), BaseWeapon::label);
         let heading_card =
             |title: &'static str, glyph, section: Section, cx: &mut Context<Self>| {
                 let open = self.advanced || self.components || self.open_section == Some(section);
@@ -755,9 +767,16 @@ impl Editor {
                         div()
                             .flex()
                             .items_center()
+                            .h(px(42.))
+                            .px_2()
                             .gap_2()
                             .child(icon(glyph))
-                            .child(heading(title)),
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(title),
+                            ),
                     )
                 } else {
                     panel.child(
@@ -800,8 +819,11 @@ impl Editor {
         let ballistics = heading_card("Ballistics", "chart", Section::Ballistics, cx).when(
             visible(Section::Ballistics),
             |card| {
-                card.children(STATS[..3].iter().copied().enumerate().map(|(index, stat)| {
-                    self.stat_row(entry, stat, index, base[index], preset, cx)
+                card.when(matches!(specific_base, Some(BaseWeapon::Bat | BaseWeapon::Crowbar)), |card| {
+                    card.child(div().text_size(px(13.)).text_color(rgb(theme_color(MUTED)))
+                        .child("Melee damage comes from the game's combat rules. Use the multiplayer damage multipliers below to tune it."))
+                }).children(STATS[..3].iter().copied().enumerate().map(|(index, stat)| {
+                    self.stat_row(entry, stat, index, base[index], preset_label, cx)
                 }))
                 .child(fields(Section::Ballistics, cx))
             },
@@ -809,7 +831,7 @@ impl Editor {
         let ammunition = heading_card("Ammo & Reload", "build", Section::Ammo, cx).when(
             visible(Section::Ammo),
             |card| {
-                card.child(self.stat_row(entry, STATS[3], 3, base[3], preset, cx))
+                card.child(self.stat_row(entry, STATS[3], 3, base[3], preset_label, cx))
                     .child(fields(Section::Ammo, cx))
             },
         );
@@ -989,7 +1011,7 @@ impl Editor {
                         primary(
                             bare_control("confirm-ytd-batch", "")
                                 .gap_2()
-                                .child(icon("refresh").text_color(rgb(accent_foreground())))
+                                .child(icon("refresh").text_color(rgb(theme_color(CANVAS))))
                                 .child("Optimise all"),
                         )
                         .h(px(34.))
@@ -1220,7 +1242,10 @@ impl Editor {
                     })))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(draft) = &mut this.weapon_draft {
-                            draft.archetype = preset;
+                            if draft.archetype != preset {
+                                draft.archetype = preset;
+                                draft.base = BaseWeapon::for_class(preset)[0];
+                            }
                         }
                         cx.notify();
                     })),
@@ -1267,8 +1292,29 @@ impl Editor {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .child(heading("BASE ARCHETYPE"))
-                    .child(presets),
+                    .child(heading("WEAPON CLASS"))
+                    .child(presets)
+                    .child(heading("CHOOSE THE BASE WEAPON"))
+                    .child(div().text_color(rgb(theme_color(MUTED))).child("The base sets starting values for damage, reach, ammo, and timing."))
+                    .child(div().flex().flex_wrap().gap_2().children(
+                        BaseWeapon::for_class(draft.archetype).iter().copied().enumerate().map(|(index, base)| {
+                            let selected = draft.base == base;
+                            button(("base-weapon", index), if selected { "check" } else { archetype_icon(draft.archetype) }, base.label())
+                                .border_1().border_color(rgb(theme_color(if selected { ACCENT } else { LINE })))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(draft) = &mut this.weapon_draft {
+                                        draft.base = base;
+                                    }
+                                    cx.notify();
+                                }))
+                        })
+                    ))
+                    .when(matches!(draft.base, BaseWeapon::Bat | BaseWeapon::Crowbar), |card| card.child(
+                        div().text_color(rgb(theme_color(MUTED))).child("The game sets the melee hit through its combat rules. The base Damage field starts at 0. Use the multiplayer damage multipliers in Ballistics to tune damage.")
+                    ))
+                    .when(draft.base == BaseWeapon::Ball, |card| card.child(
+                        div().text_color(rgb(theme_color(MUTED))).child("Ball uses throwable ammo and animation. Use your own ball model below.")
+                    )),
             )
             .child(
                 card()

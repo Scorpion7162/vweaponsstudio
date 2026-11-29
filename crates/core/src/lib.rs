@@ -6,13 +6,13 @@ mod ydr;
 pub use textures::{TextureCompression, TextureInfo};
 
 use anyhow::{Context, Result, ensure};
-pub use builder::Archetype;
-pub use resource::{BuildOptions, MetaFile, MetaKind, hash_name};
+pub use builder::{Archetype, BaseWeapon};
+pub use resource::{BuildOptions, ExportGuide, InventoryItem, MetaFile, MetaKind, hash_name};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 pub use xml::Node;
@@ -23,6 +23,8 @@ pub struct WeaponEntry {
     pub patch: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<Archetype>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_weapon: Option<BaseWeapon>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidebar_class: Option<Archetype>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -117,17 +119,38 @@ impl WeaponPackProject {
     }
 
     pub fn save(&self, folder: &Path) -> Result<()> {
-        self.autosave(folder, 0)
+        self.autosave(folder, 0).map(|_| ())
     }
 
-    pub fn autosave(&self, folder: &Path, retain: usize) -> Result<()> {
+    pub fn autosave(&self, folder: &Path, retain: usize) -> Result<bool> {
         fs::create_dir_all(folder.join("assets"))?;
         let manifest = folder.join("project.json");
-        let bytes = serde_json::to_vec(self)?;
+        let mut current = fs::File::open(&manifest).ok();
+        let current_size = current
+            .as_ref()
+            .and_then(|file| file.metadata().ok())
+            .map(|metadata| metadata.len());
+        let mut bytes =
+            Vec::with_capacity(current_size.unwrap_or(128).min(16 * 1024 * 1024) as usize);
+        serde_json::to_writer(&mut bytes, self)?;
+        if retain == 0
+            && let Some(current) = current.as_mut()
+            && current_size == Some(bytes.len() as u64)
+        {
+            let mut buffer = [0; 64 * 1024];
+            let unchanged = bytes.chunks(buffer.len()).all(|chunk| {
+                let existing = &mut buffer[..chunk.len()];
+                current.read_exact(existing).is_ok() && existing == chunk
+            });
+            if unchanged {
+                return Ok(false);
+            }
+        }
+        drop(current);
         if retain > 0 && manifest.is_file() {
             let old = fs::read(&manifest)?;
             if old == bytes {
-                return Ok(());
+                return Ok(false);
             }
             let backups = folder.join(".backups");
             fs::create_dir_all(&backups)?;
@@ -139,7 +162,8 @@ impl WeaponPackProject {
             }
             atomic_write(&backups.join("project-1.json"), &old)?;
         }
-        atomic_write(&manifest, &bytes)
+        atomic_write(&manifest, &bytes)?;
+        Ok(true)
     }
 
     pub fn replace_asset(&self, folder: &Path, target: &str, source: &Path) -> Result<()> {

@@ -1,21 +1,21 @@
 use super::*;
-use crate::icons::icon;
+use crate::icons::icon as raw_icon;
 use gpui::prelude::FluentBuilder;
 use std::time::SystemTime;
 #[path = "builder_ui.rs"]
 mod builder_ui;
 pub(super) use builder_ui::StatDrag;
 
-const CHROME: u32 = 0x0e0e10;
-const SIDEBAR: u32 = 0x141416;
-const CANVAS: u32 = 0x101012;
-const INPUT: u32 = 0x1b1b1e;
-const HAIRLINE: u32 = 0x222226;
+const CHROME: u32 = 0x10100f;
+const SIDEBAR: u32 = 0x1a1917;
+const CANVAS: u32 = 0x151412;
+const INPUT: u32 = 0x22201e;
+const HAIRLINE: u32 = 0x2b2926;
 const FOCUS: u32 = 0xf97316;
-const LINE: u32 = 0x303036;
-const FG: u32 = 0xf4f4f5;
-const MUTED: u32 = 0xa1a1aa;
-const HOVER: u32 = 0x222225;
+const LINE: u32 = 0x393633;
+const FG: u32 = 0xf6f3ed;
+const MUTED: u32 = 0xb0aaa2;
+const HOVER: u32 = 0x2d2a26;
 const ACCENT: u32 = 0xf97316;
 const MONO: &str = if cfg!(target_os = "macos") {
     "Menlo"
@@ -57,13 +57,13 @@ fn theme_color(base: u32) -> u32 {
                 _ => base,
             },
             preferences::Theme::Light => match base {
-                CHROME => 0xe9e9ec,
-                SIDEBAR => 0xf4f4f5,
-                CANVAS => 0xfafafa,
+                CHROME => 0xf1efeb,
+                SIDEBAR => 0xffffff,
+                CANVAS => 0xf7f6f3,
                 HOVER => 0xffffff,
                 INPUT => 0xfefefe,
                 LINE => 0xcfcfd5,
-                HAIRLINE => 0xe3e3e8,
+                HAIRLINE => 0xeae8e3,
                 FG => 0x18181b,
                 MUTED => 0x52525b,
                 _ => base,
@@ -115,14 +115,29 @@ struct SidebarKey {
     branches: std::collections::BTreeSet<WeaponBranch>,
 }
 
-#[derive(Default)]
-pub(super) struct SidebarCache(
-    std::cell::RefCell<Option<(SidebarKey, std::sync::Arc<Vec<SidebarRow>>)>>,
-);
+type Property = (Vec<usize>, Option<usize>, String, String);
+type Properties = std::sync::Arc<Vec<Property>>;
 
-impl SidebarCache {
+#[derive(Default)]
+struct InspectorCache {
+    selection: Option<(usize, bool, bool)>,
+    sections: [Option<Properties>; 8],
+}
+
+#[derive(Default)]
+pub(super) struct RenderCache {
+    sidebar: std::cell::RefCell<Option<(SidebarKey, std::sync::Arc<Vec<SidebarRow>>)>>,
+    inspector: std::cell::RefCell<InspectorCache>,
+}
+
+impl RenderCache {
     pub(super) fn clear(&mut self) {
-        self.0.get_mut().take();
+        self.sidebar.get_mut().take();
+        self.clear_inspector();
+    }
+
+    pub(super) fn clear_inspector(&mut self) {
+        *self.inspector.get_mut() = InspectorCache::default();
     }
 }
 
@@ -147,6 +162,8 @@ pub(super) enum Menu {
     YtdConfirmation,
     Preview,
     Export,
+    ExportFinished,
+    ExportGuide,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -215,22 +232,75 @@ fn action_icon(label: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-fn accent_foreground() -> u32 {
-    let accent = theme_color(ACCENT);
-    let linear = |shift: u32| {
-        let channel = f64::from((accent >> shift) & 0xff) / 255.;
-        if channel <= 0.04045 {
-            channel / 12.92
-        } else {
-            ((channel + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    let luminance = 0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0);
-    if luminance > 0.179 {
-        0x000000
-    } else {
-        0xffffff
-    }
+fn icon(name: &'static str) -> Svg {
+    raw_icon(name).text_color(rgb(theme_color(MUTED)))
+}
+
+fn surface() -> Div {
+    div().rounded_lg().bg(rgb(theme_color(SIDEBAR)))
+}
+
+fn page_title(label: &'static str) -> Div {
+    div()
+        .text_size(px(28.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(label)
+}
+
+fn checkbox_row(
+    id: &'static str,
+    label: &'static str,
+    description: Option<&'static str>,
+    checked: bool,
+) -> Stateful<Div> {
+    control(id, "")
+        .h_auto()
+        .min_h(px(44.))
+        .w_full()
+        .flex_shrink_0()
+        .px_3()
+        .py_2()
+        .gap_3()
+        .items_center()
+        .child(
+            div()
+                .size(px(18.))
+                .flex_shrink_0()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(rgb(theme_color(MUTED)))
+                .bg(rgb(theme_color(INPUT)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(checked, |mark| {
+                    mark.bg(rgb(theme_color(FG)))
+                        .border_color(rgb(theme_color(FG)))
+                        .child(
+                            icon("check")
+                                .size(px(13.))
+                                .text_color(rgb(theme_color(CANVAS))),
+                        )
+                }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .whitespace_normal()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
+                .when_some(description, |row, text| {
+                    row.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(theme_color(MUTED)))
+                            .child(text),
+                    )
+                }),
+        )
 }
 
 fn bare_control(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
@@ -260,6 +330,7 @@ fn value_field(
         .flex()
         .items_center()
         .when(editing, |value| value.flex_shrink_0())
+        .when(!editing, |value| value.min_w_0())
         .whitespace_nowrap()
         .child(
             div()
@@ -310,10 +381,12 @@ fn value_field(
 }
 fn primary(button: Stateful<Div>) -> Stateful<Div> {
     button
-        .bg(rgb(theme_color(ACCENT)))
-        .text_color(rgb(accent_foreground()))
+        .h(px(36.))
+        .px_3()
+        .bg(rgb(theme_color(FG)))
+        .text_color(rgb(theme_color(CANVAS)))
         .font_weight(FontWeight::SEMIBOLD)
-        .hover(|style| style.bg(rgba((theme_color(ACCENT) << 8) | 0xe0)))
+        .hover(|style| style.bg(rgba((theme_color(FG) << 8) | 0xe8)))
 }
 
 fn heading(label: &'static str) -> Div {
@@ -324,87 +397,99 @@ fn heading(label: &'static str) -> Div {
         .child(label)
 }
 
-#[cfg(windows)]
-fn toggle_maximised(window: &Window) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows::Win32::{
-        Foundation::HWND,
-        UI::WindowsAndMessaging::{IsZoomed, SW_MAXIMIZE, SW_RESTORE, ShowWindowAsync},
-    };
-
-    if let Ok(handle) = HasWindowHandle::window_handle(window) {
-        if let RawWindowHandle::Win32(handle) = handle.as_raw() {
-            let hwnd = HWND(handle.hwnd.get() as *mut _);
-            // GPUI's Windows zoom operation only maximises.
-            unsafe {
-                let command = if IsZoomed(hwnd).as_bool() {
-                    SW_RESTORE
-                } else {
-                    SW_MAXIMIZE
-                };
-                let _ = ShowWindowAsync(hwnd, command);
-            }
-        }
-    }
-}
-
-fn drag_titlebar(window: &mut Window) {
-    if window.is_fullscreen() {
-        return;
-    }
-    #[cfg(windows)]
-    {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        use windows::Win32::{
-            Foundation::{HWND, LPARAM, POINT, WPARAM},
-            UI::{
-                Input::KeyboardAndMouse::ReleaseCapture,
-                WindowsAndMessaging::{GetCursorPos, HTCAPTION, PostMessageW, WM_NCLBUTTONDOWN},
-            },
-        };
-        if let Ok(handle) = HasWindowHandle::window_handle(window) {
-            if let RawWindowHandle::Win32(handle) = handle.as_raw() {
-                let hwnd = HWND(handle.hwnd.get() as *mut _);
-                let mut cursor = POINT::default();
-                // Forward a client-area click to the native caption drag handler.
-                unsafe {
-                    if GetCursorPos(&mut cursor).is_ok() {
-                        let _ = ReleaseCapture();
-                        let packed =
-                            u32::from(cursor.x as u16) | (u32::from(cursor.y as u16) << 16);
-                        let _ = PostMessageW(
-                            Some(hwnd),
-                            WM_NCLBUTTONDOWN,
-                            WPARAM(HTCAPTION as usize),
-                            LPARAM(packed as isize),
-                        );
-                    }
-                }
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    window.start_window_move();
-}
-
 fn divider() -> Div {
     div().w(px(1.)).h(px(18.)).mx_1().bg(rgb(theme_color(LINE)))
+}
+
+fn titlebar_drag_area(area: Div, window: &Window) -> Div {
+    if !cfg!(windows) || window.is_fullscreen() {
+        return area;
+    }
+    area.on_mouse_down(MouseButton::Left, |_, _window, cx| {
+        #[cfg(windows)]
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            use windows::Win32::{
+                Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
+                UI::{
+                    Input::KeyboardAndMouse::{DragDetect, ReleaseCapture},
+                    WindowsAndMessaging::{
+                        GetCursorPos, GetWindowRect, HTCAPTION, IsZoomed, PostMessageW, SC_MOVE,
+                        SW_RESTORE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+                        ShowWindow, WM_SYSCOMMAND,
+                    },
+                },
+            };
+
+            let mut start = POINT::default();
+            if unsafe { GetCursorPos(&mut start) }.is_err() {
+                return;
+            }
+            // Wait until GPUI's mouse callback returns before entering a native move loop.
+            _window.defer(cx, move |window, _| {
+                let Ok(handle) = HasWindowHandle::window_handle(window) else {
+                    return;
+                };
+                let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+                    return;
+                };
+                let hwnd = HWND(handle.hwnd.get() as *mut _);
+                unsafe {
+                    let _ = ReleaseCapture();
+                    if IsZoomed(hwnd).as_bool() {
+                        let mut maximized = RECT::default();
+                        if GetWindowRect(hwnd, &mut maximized).is_err()
+                            || !DragDetect(hwnd, start).as_bool()
+                        {
+                            return;
+                        }
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                        let mut restored = RECT::default();
+                        let mut cursor = POINT::default();
+                        if GetWindowRect(hwnd, &mut restored).is_ok()
+                            && GetCursorPos(&mut cursor).is_ok()
+                        {
+                            let fraction = (f64::from(start.x - maximized.left)
+                                / f64::from((maximized.right - maximized.left).max(1)))
+                            .clamp(0., 1.);
+                            let anchor =
+                                (fraction * f64::from(restored.right - restored.left)) as i32;
+                            let caption_offset = (start.y - maximized.top).max(0);
+                            let _ = SetWindowPos(
+                                hwnd,
+                                None,
+                                cursor.x - anchor,
+                                cursor.y - caption_offset,
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                        }
+                    }
+                    let _ = ReleaseCapture();
+                    let _ = PostMessageW(
+                        Some(hwnd),
+                        WM_SYSCOMMAND,
+                        WPARAM((SC_MOVE | HTCAPTION) as usize),
+                        LPARAM(0),
+                    );
+                }
+            });
+            cx.stop_propagation();
+        }
+        #[cfg(not(windows))]
+        let _ = cx;
+    })
 }
 
 impl Editor {
     fn action(label: &'static str, command: Command, cx: &mut Context<Self>) -> Stateful<Div> {
         bare_control(label, "")
             .gap_2()
-            .hover(move |style| {
-                if matches!(label, "Add Weapon" | "Export Resource") {
-                    style.bg(rgba((theme_color(ACCENT) << 8) | 0xe8))
-                } else {
-                    style.bg(rgb(theme_color(HOVER)))
-                }
-            })
+            .hover(|style| style.bg(rgb(theme_color(HOVER))))
             .when_some(action_icon(label), |button, glyph| {
-                button.child(if matches!(label, "Add Weapon" | "Export Resource") {
-                    icon(glyph).text_color(rgb(accent_foreground()))
+                button.child(if label == "Add Weapon" {
+                    icon(glyph).text_color(rgb(theme_color(CANVAS)))
                 } else {
                     icon(glyph)
                 })
@@ -416,20 +501,9 @@ impl Editor {
                 "＋ Assets" => "Assets",
                 _ => label,
             })
-            .when(
-                matches!(label, "Add Weapon" | "Export Resource"),
-                |button| {
-                    button
-                        .h(px(39.))
-                        .px_4()
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .bg(rgb(theme_color(ACCENT)))
-                        .text_color(rgb(accent_foreground()))
-                },
-            )
+            .when(label == "Add Weapon", primary)
             .when(matches!(label, "Save" | "● Save"), |button| {
-                button.h(px(33.)).px_3().bg(rgb(theme_color(INPUT)))
+                button.h(px(36.)).px_3().bg(rgb(theme_color(INPUT)))
             })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.menu = None;
@@ -456,13 +530,13 @@ impl Editor {
             Menu::File | Menu::Import | Menu::Resources => "folder",
             Menu::Edit => "edit",
             Menu::Preview => "code",
-            Menu::Export => "build",
+            Menu::Export | Menu::ExportFinished | Menu::ExportGuide => "build",
             Menu::Help => "help",
             Menu::YtdConfirmation => "refresh",
         };
         let item = bare_control(label, "")
             .gap_2()
-            .child(icon(glyph))
+            .child(icon(glyph).when(accent, |icon| icon.text_color(rgb(theme_color(CANVAS)))))
             .child(label);
         (if accent {
             primary(item)
@@ -513,7 +587,15 @@ impl Editor {
                         }
                     },
                     cx,
-                )),
+                ))
+                .child(control("more-edit", "Edit").on_click(cx.listener(|this, _, _, cx| {
+                    this.menu = Some(Menu::Edit);
+                    cx.notify();
+                })))
+                .child(control("more-help", "Help").on_click(cx.listener(|this, _, _, cx| {
+                    this.menu = Some(Menu::Help);
+                    cx.notify();
+                }))),
             Menu::Edit => div()
                 .child(
                     control("focus-filter", format!("Filter weapons   {SHORTCUT_KEY}+F")).on_click(
@@ -541,6 +623,9 @@ impl Editor {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(concat!("vWeapons Studio ", env!("CARGO_PKG_VERSION"))),
                 )
+                .child(div().pb_2().text_color(rgb(theme_color(MUTED))).child(
+                    "Create a weapon pack, click Add Weapon, and pick a class and base. Enter a game ID, add your model, then export the resource."
+                ))
                 .child(format!("{SHORTCUT_KEY}+S   Save project"))
                 .child(div().child(format!("{SHORTCUT_KEY}+E   Export menu")))
                 .child(div().child(format!("{SHORTCUT_KEY}+F   Filter resources")))
@@ -576,6 +661,16 @@ impl Editor {
                     cx,
                 )),
             Menu::Preview => div()
+                .child(Self::action("Validate project", |this| {
+                    this.refresh_diagnostics();
+                    this.show(Drawer::Validation);
+                    Ok(())
+                }, cx))
+                .child(control("open-ytd-tools", "Optimise all YTDs").on_click(cx.listener(|this, _, _, cx| {
+                    this.menu = Some(Menu::YtdConfirmation);
+                    cx.notify();
+                })))
+
                 .child(Self::action(
                     "View Generated XML",
                     |this| {
@@ -594,60 +689,305 @@ impl Editor {
                     cx,
                 )),
             Menu::Export => div()
-                .child(Self::action("Export folder", |this| this.build(false), cx))
-                .child(Self::action("Export ZIP", |this| this.build(true), cx))
-                .child(Self::action(
-                    "Export to FXServer",
-                    Self::export_to_fxserver,
-                    cx,
+                .flex().flex_col().gap_4()
+                .child(page_title("Export resource"))
+                .child(div().text_color(rgb(theme_color(MUTED))).child(
+                    "Every export includes an install guide with the resource name and weapon IDs."
                 ))
-                .child(
-                    control(
-                        "spawn-output",
-                        if self.export_options.spawn_names {
-                            "✓ Spawn names"
-                        } else {
-                            "＋ Spawn names"
-                        },
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.export_options.spawn_names = !this.export_options.spawn_names;
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    control(
-                        "inventory-output",
-                        if self.export_options.ox_inventory {
-                            "✓ ox_inventory"
-                        } else {
-                            "＋ ox_inventory"
-                        },
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
+                .child(surface().flex().flex_col().gap_1().p_3()
+                    .child(div().px_3().py_1().child(heading("Include with the pack")))
+                    .child(checkbox_row("inventory-output", "Include ox_inventory setup",
+                        Some("Adds weapon entries and tells the installer where to paste them."),
+                        self.export_options.ox_inventory,
+                    ).on_click(cx.listener(|this, _, _, cx| {
                         this.export_options.ox_inventory = !this.export_options.ox_inventory;
                         cx.notify();
-                    })),
-                ),
+                    })))
+                    .child(checkbox_row("spawn-output", "Include a weapon ID list", None,
+                        self.export_options.spawn_names,
+                    ).on_click(cx.listener(|this, _, _, cx| {
+                        this.export_options.spawn_names = !this.export_options.spawn_names;
+                        cx.notify();
+                    }))))
+                .when(self.export_options.ox_inventory, |panel| panel.child(self.inventory_export_fields(cx)))
+                .child(div().flex().flex_wrap().gap_2().children(
+                    [
+                        ("Export folder", (|this: &mut Editor| this.build(false)) as Command),
+                        ("Export ZIP", (|this: &mut Editor| this.build(true)) as Command),
+                        ("Export to FXServer", Self::export_to_fxserver as Command),
+                    ].into_iter().map(|(label, export)| {
+                        let button = control(label, label).h(px(36.)).px_3();
+                        (if label == "Export folder" { primary(button) } else { button.bg(rgb(theme_color(INPUT))) })
+                            .when(self.busy, |button| button.opacity(0.5))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.busy {
+                                    let result = export(this);
+                                    this.report(result, cx);
+                                }
+                            }))
+                    }),
+                ))
+                .when(self.finished_export.is_some(), |panel| panel.child(
+                    control("last-export", "View last export").on_click(cx.listener(|this, _, _, cx| {
+                        this.menu = Some(Menu::ExportFinished);
+                        cx.notify();
+                    }))
+                ))
+                .when(self.busy, |panel| panel.child(self.status.clone())),
+            Menu::ExportFinished | Menu::ExportGuide => self.export_result_panel(cx)?,
+
         })
+    }
+
+    fn inventory_export_fields(&self, cx: &mut Context<Self>) -> Div {
+        let panel = div()
+            .p_4()
+            .rounded_lg()
+            .bg(rgb(theme_color(SIDEBAR)))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(heading("OX_INVENTORY ITEMS"))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme_color(MUTED)))
+                    .child("Click a label or weight to edit it. Weight is in grams."),
+            );
+        let Some((_, project)) = &self.project else {
+            return panel;
+        };
+        panel.children(
+            project
+                .weapons
+                .iter()
+                .filter(|weapon| !weapon.patch)
+                .enumerate()
+                .map(|(index, weapon)| {
+                    let id = weapon.info.field("Name");
+                    let item = self
+                        .export_options
+                        .inventory_items
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_else(|| weapon.inventory_item());
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_color(rgb(theme_color(MUTED)))
+                                .font_family(MONO)
+                                .child(id.to_owned())
+                                .when_some(weapon.inventory_ammo(), |label, ammo| {
+                                    label.child(format!("  -  {ammo}"))
+                                }),
+                        )
+                        .child(div().flex().gap_2().children(
+                            [(false, item.label), (true, item.weight.to_string())].map(
+                                |(weight, original)| {
+                                    let active = self
+                                        .inventory_edit
+                                        .as_ref()
+                                        .filter(|(key, field, _, _)| key == id && *field == weight);
+                                    let text = active.map_or_else(
+                                        || original.clone(),
+                                        |(_, _, value, _)| format!("{value}|"),
+                                    );
+                                    let id = id.to_owned();
+                                    control(
+                                        (
+                                            if weight {
+                                                "inventory-weight"
+                                            } else {
+                                                "inventory-label"
+                                            },
+                                            index,
+                                        ),
+                                        if weight { format!("{text} g") } else { text },
+                                    )
+                                    .h(px(34.))
+                                    .bg(rgb(theme_color(INPUT)))
+                                    .cursor_text()
+                                    .when(!weight, |field| {
+                                        field.flex_1().min_w_0().overflow_hidden()
+                                    })
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            if let Err(error) = this.commit_inventory_edit() {
+                                                this.report(Err(error), cx);
+                                                return;
+                                            }
+                                            this.inventory_edit =
+                                                Some((id.clone(), weight, original.clone(), true));
+                                            window.focus(&this.focus);
+                                            cx.notify();
+                                        },
+                                    ))
+                                },
+                            ),
+                        ))
+                }),
+        )
+    }
+
+    fn export_dialog(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("export-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(rgba(0x00000085))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(680.))
+                    .max_h((window.viewport_size().height - px(32.)).max(px(120.)))
+                    .flex()
+                    .flex_col()
+                    .rounded_lg()
+                    .bg(rgb(theme_color(CANVAS)))
+                    .child(
+                        div().flex().justify_end().px_4().pt_3().child(
+                            control("close-export-dialog", "")
+                                .size(px(30.))
+                                .px_0()
+                                .justify_center()
+                                .child(icon("close").text_color(rgb(theme_color(FG))))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.menu = None;
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .id("export-dialog-scroll")
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .px_6()
+                            .pb_6()
+                            .children(self.menu_panel(cx)),
+                    ),
+            )
+    }
+
+    fn export_result_panel(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let (path, guide) = self.finished_export.as_ref()?;
+        let guide_open = self.menu == Some(Menu::ExportGuide);
+        let folder = if path.is_dir() {
+            path.clone()
+        } else {
+            path.parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or(std::path::Path::new("."))
+                .to_owned()
+        };
+        let panel = div()
+            .p_2()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(if guide_open {
+                        "Install guide"
+                    } else {
+                        "Export complete"
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme_color(MUTED)))
+                    .child(display_path(path)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(
+                        control("open-export-folder", "Open folder").on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                let result = Self::open_folder(&folder);
+                                this.report(result, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        control(
+                            "view-export-guide",
+                            if guide_open {
+                                "Back"
+                            } else {
+                                "View install guide"
+                            },
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.menu = Some(if guide_open {
+                                Menu::ExportFinished
+                            } else {
+                                Menu::ExportGuide
+                            });
+                            cx.notify();
+                        })),
+                    )
+                    .when(guide.inventory_entries.is_some(), |row| {
+                        row.child(
+                            control("copy-export-inventory", "Copy ox_inventory entries").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(entries) = this
+                                        .finished_export
+                                        .as_ref()
+                                        .and_then(|(_, guide)| guide.inventory_entries.as_ref())
+                                    {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            entries.clone(),
+                                        ));
+                                        this.status = "Copied ox_inventory entries".into();
+                                        cx.notify();
+                                    }
+                                }),
+                            ),
+                        )
+                    }),
+            );
+        Some(panel.when(guide_open, |panel| {
+            panel.child(
+                div()
+                    .id("export-install-guide")
+                    .max_h(px(360.))
+                    .overflow_y_scroll()
+                    .bg(rgb(theme_color(INPUT)))
+                    .rounded_md()
+                    .p_2()
+                    .children(
+                        guide
+                            .instructions
+                            .lines()
+                            .filter(|line| !line.starts_with("```"))
+                            .map(|line| {
+                                div()
+                                    .min_h(px(10.))
+                                    .child(line.trim_start_matches('#').trim_start().to_owned())
+                            }),
+                    ),
+            )
+        }))
     }
 
     fn has_dirty_fields(&self) -> bool {
         !self.dirty_entries.is_empty()
             || (self.edit.is_some() && !self.replace_on_type && !self.choices_open)
     }
-    fn desktop_menus(&self, cx: &mut Context<Self>) -> Div {
-        div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(Self::menu_button(Menu::File, "File", false, cx))
-            .child(Self::menu_button(Menu::Edit, "Edit", false, cx))
-            .child(Self::menu_button(Menu::Preview, "View", false, cx))
-            .child(Self::menu_button(Menu::Export, "Build", false, cx))
-            .child(Self::menu_button(Menu::Help, "Help", false, cx))
-    }
-    fn toolbar(&self, window: &Window, compact: bool, cx: &mut Context<Self>) -> Div {
+    fn toolbar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let mut bar = div()
             .h(px(44.))
             .px_2()
@@ -659,27 +999,27 @@ impl Editor {
             .when(self.project.is_some(), |chrome| {
                 chrome.border_b_1().border_color(rgb(theme_color(LINE)))
             })
-            .child(
-                div()
-                    .px_2()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .on_mouse_down(MouseButton::Left, |_, window, _| drag_titlebar(window))
-                    .window_control_area(WindowControlArea::Drag)
-                    .child("vWeapons Studio"),
-            );
-        if self.project.is_some() && !compact {
-            bar = bar.child(divider()).child(self.desktop_menus(cx));
+            .when(cfg!(windows), |bar| {
+                bar.child(titlebar_drag_area(
+                    div()
+                        .px_2()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("vWeapons Studio"),
+                    window,
+                ))
+            });
+        if self.project.is_some() {
+            bar = bar
+                .child(Self::menu_button(Menu::File, "File", false, cx))
+                .child(Self::menu_button(Menu::Preview, "View", false, cx));
         }
-        bar = bar.child(
-            div()
-                .flex_1()
-                .h_full()
-                .on_mouse_down(MouseButton::Left, |_, window, _| drag_titlebar(window))
-                .window_control_area(WindowControlArea::Drag),
-        );
+        bar = bar.child(titlebar_drag_area(
+            div().flex_1().min_w(px(24.)).h_full(),
+            window,
+        ));
         if self.project.is_some() {
             let mut modes = div()
                 .flex()
@@ -706,21 +1046,6 @@ impl Editor {
                 );
             }
             bar = bar.child(modes).child(divider());
-        }
-        if self.project.is_some() {
-            bar = bar.child(
-                control("validate", "Validate")
-                    .h(px(33.))
-                    .px_3()
-                    .gap_2()
-                    .child(icon("check"))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.menu = None;
-                        this.refresh_diagnostics();
-                        this.show(Drawer::Validation);
-                        this.report(Ok(()), cx);
-                    })),
-            );
         }
         if self.project.is_some() {
             bar = bar.child(Self::action(
@@ -755,58 +1080,40 @@ impl Editor {
                 })),
         );
         if self.project.is_some() {
-            bar = bar.child(Self::menu_button(
-                Menu::YtdConfirmation,
-                "Optimise all YTDs",
-                false,
-                cx,
-            ));
-            bar = bar.child(Self::action(
-                "Export Resource",
-                |editor| editor.build(false),
-                cx,
-            ));
+            bar = bar.child(Self::menu_button(Menu::Export, "Export Resource", true, cx));
         }
-        #[cfg(windows)]
-        if !window.is_fullscreen() {
-            bar = bar
-                .child(divider())
-                .child(control("minimize", "−").on_click(|_, window, _| window.minimize_window()))
-                .child(
-                    control(
-                        "maximize",
-                        if window.is_maximized() {
-                            "\u{2750}"
-                        } else {
-                            "\u{25a1}"
-                        },
-                    )
-                    .on_click(|_, window, _| toggle_maximised(window)),
-                )
-                .child(
-                    control("close", "×").on_click(cx.listener(|this, _, window, cx| {
-                        if !this.can_close(cx) {
-                            this.report(
-                                Err(anyhow::anyhow!("Wait for the current project operation")),
-                                cx,
-                            );
-                        } else {
-                            window.remove_window();
-                        }
-                    })),
-                );
+        if cfg!(windows) && !window.is_fullscreen() {
+            bar = bar.child(divider()).children(
+                [
+                    ("caption-minimise", "−", WindowControlArea::Min),
+                    (
+                        "caption-maximise",
+                        if window.is_maximized() { "❐" } else { "□" },
+                        WindowControlArea::Max,
+                    ),
+                    ("caption-close", "×", WindowControlArea::Close),
+                ]
+                .into_iter()
+                .map(|(id, symbol, area)| {
+                    control(id, symbol)
+                        .w(px(36.))
+                        .h_full()
+                        .px_0()
+                        .justify_center()
+                        .occlude()
+                        .window_control_area(area)
+                }),
+            );
         }
         bar
     }
 
     fn welcome(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let mut recents = div()
+        let mut recents = surface()
             .flex_1()
             .min_w_0()
-            .rounded_lg()
             .overflow_hidden()
-            .bg(rgb(theme_color(SIDEBAR)))
-            .child(div().px_4().py_3().child(heading("RECENT PROJECTS")));
+            .child(div().px_4().py_3().child(heading("Recent projects")));
         let projects = self.recents.as_deref().unwrap_or_default();
         if projects.is_empty() {
             let message = if self.recents.is_none() {
@@ -880,12 +1187,10 @@ impl Editor {
                     })),
             );
         }
-        let mut start = div()
+        let mut start = surface()
             .flex_1()
             .min_w_0()
-            .rounded_lg()
-            .bg(rgb(theme_color(SIDEBAR)))
-            .child(div().px_4().py_3().child(heading("QUICK START")));
+            .child(div().px_4().py_3().child(heading("Quick start")));
         for (glyph, title, detail, command) in [
             (
                 "add",
@@ -967,9 +1272,8 @@ impl Editor {
         }
         div().id("welcome").flex_1().min_h_0().overflow_y_scroll()
             .child(div().mx_auto().max_w(px(980.)).px_8().py_12()
-                .child(div().text_size(px(34.)).font_weight(FontWeight::SEMIBOLD).child("Weapon packs"))
-                .child(div().mt_2().text_color(rgb(theme_color(MUTED))).child("Build and tune FiveM resources."))
-                .child(div().mt_8().flex().items_start().gap_4().child(start).child(recents))
+                .child(page_title("Weapon packs"))
+                .child(div().mt_6().flex().gap_4().child(start).child(recents))
                 .child(div().mt_4().text_size(px(12.)).text_color(rgb(theme_color(MUTED))).child("Drop a project, resource folder, or replacement .meta anywhere in this window.")))
     }
 
@@ -984,7 +1288,7 @@ impl Editor {
             collapsed: self.collapsed_weapons,
             branches: self.collapsed_weapon_nodes.clone(),
         };
-        if let Some((cached, rows)) = self.sidebar_cache.0.borrow().as_ref() {
+        if let Some((cached, rows)) = self.render_cache.sidebar.borrow().as_ref() {
             if *cached == key {
                 return rows.clone();
             }
@@ -1188,7 +1492,7 @@ impl Editor {
             }
         }
         let rows = std::sync::Arc::new(items);
-        self.sidebar_cache.0.replace(Some((key, rows.clone())));
+        self.render_cache.sidebar.replace(Some((key, rows.clone())));
         rows
     }
 
@@ -1578,7 +1882,7 @@ impl Editor {
         }
         self.entry_menu = None;
         self.organise_menu = None;
-        self.sidebar_cache.clear();
+        self.render_cache.clear();
         self.save()
     }
 
@@ -1653,7 +1957,7 @@ impl Editor {
         }
         self.entry_menu = None;
         self.organise_menu = None;
-        self.sidebar_cache.clear();
+        self.render_cache.clear();
         self.save()
     }
 
@@ -1664,8 +1968,7 @@ impl Editor {
             .bg(rgb(theme_color(SIDEBAR)))
             .border_1()
             .border_color(rgb(theme_color(LINE)))
-            .rounded_lg()
-            .shadow_lg();
+            .rounded_lg();
         let Some((_, project)) = &self.project else {
             return panel;
         };
@@ -2038,8 +2341,18 @@ impl Editor {
                 cx.notify();
             }))
     }
-    fn section_form(&self, node: &Node, section: Section, cx: &mut Context<Self>) -> Div {
-        let mut form = div().w_full().max_w(px(640.)).px_2();
+    fn section_properties(&self, node: &Node, section: Section) -> Properties {
+        let key = (self.selected, self.components, self.advanced);
+        let mut cache = self.render_cache.inspector.borrow_mut();
+        if cache.selection != Some(key) {
+            *cache = InspectorCache {
+                selection: Some(key),
+                ..InspectorCache::default()
+            };
+        }
+        if let Some(properties) = &cache.sections[section as usize] {
+            return properties.clone();
+        }
         let mut values = Vec::new();
         for (index, child) in node.children.iter().enumerate() {
             let tag = child.tag.as_str();
@@ -2067,6 +2380,14 @@ impl Editor {
         if !self.components && section == Section::Ballistics {
             values.sort_by_key(|(path, _, _, _)| ballistics_group(&node.children[path[0]].tag).0);
         }
+        let values = std::sync::Arc::new(values);
+        cache.sections[section as usize] = Some(values.clone());
+        values
+    }
+
+    fn section_form(&self, node: &Node, section: Section, cx: &mut Context<Self>) -> Div {
+        let mut form = div().w_full().max_w(px(640.)).px_2();
+        let values = self.section_properties(node, section);
         let mut last_group = String::new();
         let start_index = section as usize * 10_000;
         let mut index = start_index;
@@ -2098,7 +2419,17 @@ impl Editor {
                 );
             }
             last_group = group.to_owned();
-            let mut inputs = div().flex().gap_1().items_center().flex_shrink_0();
+            let vector = values.iter().any(|(_, _, label, _)| {
+                label
+                    .rsplit_once(" · ")
+                    .is_some_and(|(_, key)| matches!(key, "x" | "y" | "z"))
+            });
+            let mut inputs = div()
+                .flex()
+                .gap_1()
+                .items_center()
+                .when(vector, |row| row.w_full().flex_wrap())
+                .when(!vector, |row| row.flex_shrink_0());
             for (path, attr, label, value) in values {
                 let axis = label.rsplit_once(" · ").and_then(|(_, key)| match key {
                     "x" => Some("X"),
@@ -2111,10 +2442,12 @@ impl Editor {
                     .as_ref()
                     .filter(|(current, key, _)| !self.rpm_edit && current == path && key == attr);
                 let choices = field_choices(tag, value);
-                let display = if !choices.is_empty() {
-                    format!("{value} ▾")
-                } else if let Some((_, _, text)) = active {
+                let audio = tag == "Audio";
+                let display = if let Some((_, _, text)) = active.filter(|_| !self.choices_open) {
                     text.clone()
+                } else if !choices.is_empty() {
+                    let label = if audio { sound_label(value) } else { value };
+                    format!("{label} ▾")
                 } else if value.is_empty() {
                     "—".into()
                 } else {
@@ -2127,7 +2460,9 @@ impl Editor {
                             .occlude()
                             .flex()
                             .flex_col()
-                            .w(px(180.))
+                            .w(px(210.))
+                            .max_h(px(310.))
+                            .overflow_y_scroll()
                             .p_1()
                             .bg(rgb(theme_color(SIDEBAR)))
                             .border_1()
@@ -2140,7 +2475,12 @@ impl Editor {
                         for (option, choice) in choices.iter().enumerate() {
                             let selected = choice.eq_ignore_ascii_case(value);
                             let choice = choice.to_string();
-                            let item = control(("choice", option), choice.clone())
+                            let label = if audio {
+                                sound_label(&choice).to_owned()
+                            } else {
+                                choice.clone()
+                            };
+                            let item = control(("choice", option), label)
                                 .justify_between()
                                 .when(selected, |item| {
                                     item.bg(rgb(theme_color(HOVER)))
@@ -2155,6 +2495,18 @@ impl Editor {
                                     this.report(result, cx);
                                 }));
                             menu = menu.child(item);
+                        }
+                        if audio {
+                            menu = menu.child(
+                                control("custom-sound", "Enter a custom sound set").on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.choices_open = false;
+                                        this.replace_on_type = true;
+                                        window.focus(&this.focus);
+                                        cx.notify();
+                                    }),
+                                ),
+                            );
                         }
                         div().absolute().left_0().top(px(40.)).child(
                             deferred(anchored().snap_to_window_with_margin(px(8.)).child(menu))
@@ -2230,8 +2582,8 @@ impl Editor {
                                     value_field(
                                         index,
                                         display,
-                                        if axis.is_some() { 62. } else { 180. },
-                                        active.is_some() && !has_choices,
+                                        if axis.is_some() { 88. } else { 180. },
+                                        active.is_some() && !self.choices_open,
                                         self.replace_on_type,
                                         axis.is_none().then(|| field_unit(field)).flatten(),
                                     )
@@ -2239,19 +2591,19 @@ impl Editor {
                                     .overflow_hidden()
                                     .bg(rgb(theme_color(INPUT)))
                                     .border_1()
-                                    .border_color(rgb(if active.is_some() { FOCUS } else { LINE }))
+                                    .border_color(rgb(theme_color(if active.is_some() {
+                                        FOCUS
+                                    } else {
+                                        LINE
+                                    })))
                                     .font_family(MONO)
                                     .text_size(px(15.))
-                                    .when(
-                                        axis.is_none() && !value.is_empty() && active.is_none(),
-                                        |field| {
-                                            let full_value = value.clone();
-                                            field.tooltip(move |_, cx| {
-                                                cx.new(|_| FullValueTooltip(full_value.clone()))
-                                                    .into()
-                                            })
-                                        },
-                                    )
+                                    .when(!value.is_empty() && active.is_none(), |field| {
+                                        let full_value = value.clone();
+                                        field.tooltip(move |_, cx| {
+                                            cx.new(|_| FullValueTooltip(full_value.clone())).into()
+                                        })
+                                    })
                                     .on_click(cx.listener(
                                         move |this, _, window, cx| {
                                             if this.rpm_edit
@@ -2285,6 +2637,7 @@ impl Editor {
                     .justify_between()
                     .items_center()
                     .gap_2()
+                    .when(vector, |row| row.flex_col().items_start().gap_1().py_2())
                     .min_h(px(if self.preferences.compact { 40. } else { 46. }))
                     .border_b_1()
                     .border_color(rgb(theme_color(HAIRLINE)))
@@ -2623,7 +2976,38 @@ fn highlight_line(line: &str) -> StyledText {
 
     StyledText::new(text).with_highlights(spans)
 }
+const SOUND_SETS: &[(&str, &str)] = &[
+    ("", "None"),
+    ("AUDIO_ITEM_PISTOL", "Pistol"),
+    ("AUDIO_ITEM_PISTOL50", "Pistol .50"),
+    ("AUDIO_ITEM_APPISTOL", "AP Pistol"),
+    ("AUDIO_ITEM_REVOLVER", "Heavy Revolver"),
+    ("AUDIO_ITEM_SNSPISTOL", "SNS Pistol"),
+    ("AUDIO_ITEM_COMBATPISTOL", "Combat Pistol"),
+    ("AUDIO_ITEM_HEAVYPISTOL", "Heavy Pistol"),
+    ("AUDIO_ITEM_MICROSMG", "Micro SMG"),
+    ("AUDIO_ITEM_SMG", "SMG"),
+    ("AUDIO_ITEM_ASSAULTRIFLE", "Assault Rifle"),
+    ("AUDIO_ITEM_CARBINERIFLE", "Carbine Rifle"),
+    ("AUDIO_ITEM_PUMPSHOTGUN", "Pump Shotgun"),
+    ("AUDIO_ITEM_ASSAULTSHOTGUN", "Assault Shotgun"),
+    ("AUDIO_ITEM_SNIPERRIFLE", "Sniper Rifle"),
+    ("AUDIO_ITEM_HEAVYSNIPER", "Heavy Sniper"),
+    ("AUDIO_ITEM_MG", "Machine Gun"),
+    ("AUDIO_ITEM_COMBATMG", "Combat MG"),
+];
+
+fn sound_label(value: &str) -> &str {
+    SOUND_SETS
+        .iter()
+        .find(|(sound, _)| sound.eq_ignore_ascii_case(value))
+        .map_or(value, |(_, label)| *label)
+}
+
 fn field_choices(tag: &str, value: &str) -> Vec<&'static str> {
+    if tag == "Audio" {
+        return SOUND_SETS.iter().map(|(sound, _)| *sound).collect();
+    }
     if value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("false") {
         return vec!["true", "false"];
     }
@@ -2656,6 +3040,7 @@ fn archetype_icon(archetype: Archetype) -> &'static str {
         Archetype::Sniper => "sniper",
         Archetype::Heavy => "heavy",
         Archetype::Melee => "melee",
+        Archetype::Throwable => "ball",
     }
 }
 
@@ -2673,6 +3058,7 @@ fn weapon_archetype(template: Option<Archetype>, entry: &Node) -> Archetype {
         "GROUP_SNIPER" => Archetype::Sniper,
         "GROUP_MG" | "GROUP_HEAVY" => Archetype::Heavy,
         "GROUP_MELEE" | "GROUP_UNARMED" => Archetype::Melee,
+        "GROUP_THROWN" => Archetype::Throwable,
         _ => Archetype::Pistol,
     })
 }
@@ -2703,6 +3089,9 @@ fn simple_field(component: bool, section: Section, tag: &str) -> bool {
             tag,
             "Damage"
                 | "DamageType"
+                | "NetworkPlayerDamageModifier"
+                | "NetworkPedDamageModifier"
+                | "ForceHitPed"
                 | "ClipSize"
                 | "TimeBetweenShots"
                 | "BulletsInBatch"
@@ -2772,6 +3161,9 @@ fn field_label(field: &str) -> String {
         "Audio" => "Sound set".into(),
         "Damage" => "Damage per hit".into(),
         "DamageType" => "Damage type".into(),
+        "NetworkPlayerDamageModifier" => "Multiplayer damage to players".into(),
+        "NetworkPedDamageModifier" => "Multiplayer damage to NPCs".into(),
+        "ForceHitPed" => "Impact force on characters".into(),
         "ClipSize" => "Magazine capacity".into(),
         "TimeBetweenShots" => "Time between shots (seconds)".into(),
         "BulletsInBatch" => "Projectiles per shot".into(),
@@ -2933,10 +3325,13 @@ fn modified_label(time: SystemTime) -> String {
 
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let compact_toolbar = window.viewport_size().width < px(1250.);
         PALETTE.with(|cell| cell.set((self.preferences.theme, self.preferences.accent)));
         let drawer = self.drawer.clone();
         self.update_preview(drawer.as_ref());
+        let export_open = matches!(
+            self.menu,
+            Some(Menu::Export | Menu::ExportFinished | Menu::ExportGuide)
+        );
         let body = if self.settings_open {
             self.settings_page(cx).into_any_element()
         } else if let Some((_, project)) = &self.project {
@@ -3008,18 +3403,7 @@ impl Render for Editor {
             .text_color(rgb(theme_color(FG)))
             .text_size(px(13.))
             .font_family(UI_FONT)
-            .child(self.toolbar(window, compact_toolbar, cx))
-            .when(compact_toolbar && self.project.is_some(), |view| {
-                view.child(
-                    div()
-                        .h(px(32.))
-                        .px_2()
-                        .bg(rgb(theme_color(CHROME)))
-                        .border_b_1()
-                        .border_color(rgb(theme_color(LINE)))
-                        .child(self.desktop_menus(cx)),
-                )
-            })
+            .child(self.toolbar(window, cx))
             .child(body);
         let mut status = div()
             .h(px(24.))
@@ -3093,7 +3477,9 @@ impl Render for Editor {
             status = status.child(self.status.clone());
         }
         view = view.child(status);
-        if self.project.is_some() {
+        if export_open {
+            view = view.child(self.export_dialog(window, cx));
+        } else if self.project.is_some() {
             if let Some(panel) = self.menu_panel(cx) {
                 view =
                     view.child(div().id("dismiss-menu").absolute().inset_0().on_click(
@@ -3106,21 +3492,15 @@ impl Render for Editor {
                     .child(
                         panel
                             .absolute()
-                            .top(px(if compact_toolbar { 75. } else { 43. }))
+                            .top(px(43.))
                             .w(px(208.))
                             .p_1()
                             .rounded_lg()
-                            .shadow_lg()
                             .bg(rgb(theme_color(SIDEBAR)))
                             .border_1()
                             .border_color(rgb(theme_color(LINE)))
                             .when(self.menu == Some(Menu::YtdConfirmation), |panel| {
-                                panel
-                                    .right(px(12.))
-                                    .w(px(360.))
-                                    .p_4()
-                                    .rounded_lg()
-                                    .shadow_lg()
+                                panel.right(px(12.)).w(px(360.)).p_4().rounded_lg()
                             })
                             .when(self.menu == Some(Menu::Resources), |panel| {
                                 panel.left(px(230.)).w(px(520.))
@@ -3129,24 +3509,21 @@ impl Render for Editor {
                                 panel.left(px(230.))
                             })
                             .when(self.menu == Some(Menu::Preview), |panel| {
-                                panel.left(px(if compact_toolbar { 143. } else { 275. }))
+                                panel.left(px(if cfg!(windows) { 194. } else { 70. }))
                             })
                             .when(self.menu == Some(Menu::File), |panel| {
-                                panel.left(px(if compact_toolbar { 8. } else { 161. }))
+                                panel.left(px(if cfg!(windows) { 132. } else { 8. }))
                             })
                             .when(self.menu == Some(Menu::Edit), |panel| {
-                                panel.left(px(if compact_toolbar { 75. } else { 212. }))
+                                panel.left(px(if cfg!(windows) { 132. } else { 8. }))
                             })
                             .when(self.menu == Some(Menu::Help), |panel| {
-                                panel.left(px(if compact_toolbar { 284. } else { 413. }))
-                            })
-                            .when(self.menu == Some(Menu::Export), |panel| {
-                                panel.left(px(if compact_toolbar { 213. } else { 345. }))
+                                panel.left(px(if cfg!(windows) { 132. } else { 8. }))
                             }),
                     );
             }
         }
-        if let Some(position) = self.entry_menu {
+        if !export_open && let Some(position) = self.entry_menu {
             view = view.child(self.entry_context_menu(position, cx));
         }
         view

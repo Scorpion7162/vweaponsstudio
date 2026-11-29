@@ -132,15 +132,23 @@ impl Node {
             Some("UTF-8"),
             None,
         )))?;
-        self.write(&mut writer)?;
-        Ok(String::from_utf8(writer.into_inner())? + "\n")
+        let mut start = BytesStart::new(String::with_capacity(128));
+        self.write(&mut writer, &mut start)?;
+        let mut bytes = writer.into_inner();
+        bytes.push(b'\n');
+        Ok(String::from_utf8(bytes)?)
     }
 
-    fn write(&self, writer: &mut Writer<Vec<u8>>) -> Result<()> {
-        let mut start = BytesStart::new(&self.tag);
-        for (key, value) in &self.attributes {
-            start.push_attribute((key.as_str(), value.as_str()));
-        }
+    fn write(&self, writer: &mut Writer<Vec<u8>>, scratch: &mut BytesStart<'_>) -> Result<()> {
+        let start = if self.attributes.is_empty() {
+            BytesStart::new(&self.tag)
+        } else {
+            scratch.clear_attributes().set_name(self.tag.as_bytes());
+            for (key, value) in &self.attributes {
+                scratch.push_attribute((key.as_str(), value.as_str()));
+            }
+            scratch.borrow()
+        };
         if self.children.is_empty() && self.text.is_empty() {
             writer.write_event(Event::Empty(start))?;
         } else {
@@ -149,7 +157,7 @@ impl Node {
                 writer.write_event(Event::Text(BytesText::new(&self.text)))?;
             }
             for child in &self.children {
-                child.write(writer)?;
+                child.write(writer, scratch)?;
             }
             writer.write_event(Event::End(BytesEnd::new(&self.tag)))?;
         }

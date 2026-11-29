@@ -25,6 +25,10 @@ const PATHS: &[(&str, &str)] = &[
         "sniper",
         "M1 8h4l2-2h5l1 1h2v2H9l-1 3H5V9H1z M7 3h5v2H7z M8 5v1m3-1v1",
     ),
+    (
+        "ball",
+        "M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2z M5 3c3 2 3 8 0 10 M11 3c-3 2-3 8 0 10",
+    ),
     ("heavy", "M2 4h9v2h4v4h-5v3H4V9H1V6h1z M11 7h4m-10 3h3"),
     ("melee", "m3 12 8-9 3-1-1 3-8 9z M2 10l4 4 M2 14l1-1"),
     ("delete", "M3 4h10 M6 4V2h4v2 M4 4l1 10h6l1-10 M7 6v6m2-6v6"),
@@ -40,6 +44,7 @@ const PATHS: &[(&str, &str)] = &[
     ("save", "M2 2h10l2 2v10H2z M5 2v4h6V2 M5 14v-4h6v4"),
     ("chevron-down", "m4 6 4 4 4-4"),
     ("chevron-right", "m6 4 4 4-4 4"),
+    ("close", "M4 4l8 8 M12 4l-8 8"),
     ("add", "M8 3v10 M3 8h10"),
     ("copy", "M5 5h8v9H5z M3 11H2V2h8v1"),
     ("code", "m5 5-3 3 3 3 m6-6 3 3-3 3 M9 3l-2 10"),

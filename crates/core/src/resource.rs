@@ -1,6 +1,6 @@
 use crate::{ComponentEntry, Node, WeaponEntry, WeaponPackProject, asset_name};
 use anyhow::{Context, Result, bail, ensure};
-use globset::GlobBuilder;
+use globset::{GlobBuilder, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -28,6 +28,14 @@ impl MetaKind {
         Self::Weapons,
         Self::WeaponPatch,
     ];
+
+    fn directory(self) -> &'static str {
+        self.schema().0.trim_end_matches(".meta")
+    }
+
+    fn export_path(self) -> String {
+        format!("meta/{}/{}", self.directory(), self.schema().0)
+    }
 
     fn schema(self) -> (&'static str, &'static str, &'static str) {
         match self {
@@ -61,6 +69,34 @@ impl MetaKind {
     }
 }
 
+fn export_manifest(groups: &[(MetaKind, String)]) -> String {
+    let mut manifest = String::from("fx_version 'cerulean'\ngame 'gta5'\n\nfiles {\n");
+    for (_, directory) in groups {
+        manifest.push_str(&format!("    '{directory}/*.meta',\n"));
+    }
+    manifest.push_str("}\n\n");
+    for (kind, directory) in groups {
+        manifest.push_str(&format!(
+            "data_file '{}' '{directory}/*.meta'\n",
+            kind.schema().1
+        ));
+    }
+    manifest
+}
+
+fn metadata_group(groups: &mut Vec<(MetaKind, String)>, kind: MetaKind) -> &str {
+    if groups.last().is_none_or(|(last, _)| *last != kind) {
+        // Keep separately declared runs in order when an import interleaves metadata types.
+        let directory = if groups.iter().any(|(previous, _)| *previous == kind) {
+            format!("meta/{}/{:08}", kind.directory(), groups.len())
+        } else {
+            format!("meta/{}", kind.directory())
+        };
+        groups.push((kind, directory));
+    }
+    &groups.last().expect("metadata group just added").1
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct MetaFile {
     pub kind: MetaKind,
@@ -88,10 +124,182 @@ impl MetaFile {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct BuildOptions {
     pub spawn_names: bool,
     pub ox_inventory: bool,
+    pub inventory_items: BTreeMap<String, InventoryItem>,
+}
+
+#[derive(Clone, Debug)]
+pub struct InventoryItem {
+    pub label: String,
+    pub weight: u32,
+}
+
+impl WeaponEntry {
+    fn inventory_throwable(&self) -> bool {
+        self.info
+            .field("Group")
+            .eq_ignore_ascii_case("GROUP_THROWN")
+            || self
+                .info
+                .field("WeaponFlags")
+                .split_ascii_whitespace()
+                .any(|flag| flag.eq_ignore_ascii_case("Thrown"))
+    }
+
+    pub fn inventory_ammo(&self) -> Option<&'static str> {
+        use crate::BaseWeapon as Base;
+        let group = self.info.field("Group").to_ascii_uppercase();
+        if self.inventory_throwable()
+            || group == "GROUP_MELEE"
+            || self.info.field("FireType").eq_ignore_ascii_case("MELEE")
+        {
+            return None;
+        }
+        if let Some(base) = self.base_weapon {
+            return Some(match base {
+                Base::Pistol | Base::CombatPistol | Base::AppPistol | Base::Smg | Base::MiniSmg => {
+                    "ammo-9"
+                }
+                Base::Pistol50 => "ammo-50",
+                Base::HeavyPistol | Base::SnsPistol | Base::MicroSmg => "ammo-45",
+                Base::Revolver => "ammo-44",
+                Base::AssaultRifle | Base::Mg => "ammo-rifle2",
+                Base::AssaultSmg
+                | Base::CarbineRifle
+                | Base::AdvancedRifle
+                | Base::SpecialCarbine
+                | Base::CombatMg => "ammo-rifle",
+                Base::PumpShotgun | Base::AssaultShotgun | Base::SawedOffShotgun => "ammo-shotgun",
+                Base::SniperRifle | Base::MarksmanRifle => "ammo-sniper",
+                Base::HeavySniper => "ammo-heavysniper",
+                Base::Bat | Base::Crowbar | Base::Ball => return None,
+            });
+        }
+        let ammo = self
+            .info
+            .child("AmmoInfo")
+            .map(|node| {
+                node.attributes
+                    .iter()
+                    .find(|(key, _)| key == "ref")
+                    .map_or(node.text.as_str(), |(_, value)| value)
+            })
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        match ammo.as_str() {
+            "AMMO_RPG" | "AMMO_HOMINGLAUNCHER" => return Some("ammo-rocket"),
+            "AMMO_GRENADELAUNCHER" => return Some("ammo-grenade"),
+            "AMMO_EMPLAUNCHER" => return Some("ammo-emp"),
+            "AMMO_FIREWORK" => return Some("ammo-firework"),
+            "AMMO_FLAREGUN" => return Some("ammo-flare"),
+            "AMMO_MUSKET" => return Some("ammo-musket"),
+            "AMMO_RAILGUN" | "AMMO_RAILGUNXM3" => return Some("ammo-railgun"),
+            _ => {}
+        }
+        let id = self.info.field("Name").to_ascii_uppercase();
+        let audio = self.info.field("Audio").to_ascii_uppercase();
+        let model_hint = id.strip_prefix("WEAPON_").unwrap_or(&id);
+        let sound_hint = audio.strip_prefix("AUDIO_ITEM_").unwrap_or(&audio);
+        for hint in [model_hint, sound_hint] {
+            match hint {
+                "PISTOL50" => return Some("ammo-50"),
+                "HEAVYPISTOL" | "SNSPISTOL" | "SNSPISTOL_MK2" | "MICROSMG" => {
+                    return Some("ammo-45");
+                }
+                "REVOLVER" | "REVOLVER_MK2" | "NAVYREVOLVER" => return Some("ammo-44"),
+                "MARKSMANPISTOL" => return Some("ammo-22"),
+                "HEAVYSNIPER" | "HEAVYSNIPER_MK2" => return Some("ammo-heavysniper"),
+                "ASSAULTRIFLE" | "ASSAULTRIFLE_MK2" | "MG" | "MINIGUN" => {
+                    return Some("ammo-rifle2");
+                }
+                "ASSAULTSMG" => return Some("ammo-rifle"),
+                _ => {}
+            }
+        }
+        match ammo.as_str() {
+            "AMMO_PISTOL" | "AMMO_SMG" => Some("ammo-9"),
+            "AMMO_RIFLE" | "AMMO_MG" => Some("ammo-rifle"),
+            "AMMO_SHOTGUN" => Some("ammo-shotgun"),
+            "AMMO_SNIPER" => Some("ammo-sniper"),
+            _ => match group.as_str() {
+                "GROUP_PISTOL" | "GROUP_SMG" => Some("ammo-9"),
+                "GROUP_RIFLE" | "GROUP_MG" => Some("ammo-rifle"),
+                "GROUP_SHOTGUN" => Some("ammo-shotgun"),
+                "GROUP_SNIPER" => Some("ammo-sniper"),
+                _ => None,
+            },
+        }
+    }
+
+    pub fn inventory_item(&self) -> InventoryItem {
+        let id = self.info.field("Name");
+        let label = id
+            .strip_prefix("WEAPON_")
+            .unwrap_or(id)
+            .split('_')
+            .filter(|part| !part.is_empty())
+            .map(|part| {
+                let mut chars = part.chars();
+                chars.next().unwrap_or_default().to_uppercase().to_string()
+                    + &chars.as_str().to_lowercase()
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        InventoryItem {
+            label,
+            weight: if self.info.child("AmmoInfo").is_some_and(|node| {
+                node.attributes
+                    .iter()
+                    .any(|(key, value)| key == "ref" && value == "AMMO_BALL")
+            }) {
+                150
+            } else {
+                1000
+            },
+        }
+    }
+}
+
+fn escape_inventory_label(label: &str) -> String {
+    let mut escaped = String::new();
+    for ch in label.chars() {
+        match ch {
+            '\\' | '\'' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            ch if ch.is_ascii_control() => escaped.push_str(&format!("\\{:03}", ch as u32)),
+            ch => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+pub struct ExportGuide {
+    pub instructions: String,
+    pub inventory_entries: Option<String>,
+}
+
+fn export_resource_name(destination: &Path, zip: bool) -> Result<&str> {
+    let name = if zip {
+        destination.file_stem()
+    } else {
+        destination.file_name()
+    };
+    let name = name
+        .and_then(|name| name.to_str())
+        .context("Choose a resource name")?;
+    ensure!(
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')),
+        "Use only letters, numbers, hyphens, and underscores in the resource name"
+    );
+    Ok(name)
 }
 
 // Merge keyed containers by identity, and preserve list order at the first occurrence.
@@ -308,6 +516,7 @@ impl WeaponPackProject {
                         self.weapons.push(WeaponEntry {
                             patch: file.kind == MetaKind::WeaponPatch,
                             template: None,
+                            base_weapon: None,
                             sidebar_class: None,
                             sidebar_folder: None,
                             assets: model_assets(info),
@@ -412,8 +621,7 @@ impl WeaponPackProject {
 
     fn compile_source_layout(&self, layout: &[SourceLayout]) -> Result<BTreeMap<String, String>> {
         let mut output = BTreeMap::new();
-        let mut files = String::new();
-        let mut declarations = String::new();
+        let mut manifest_groups = Vec::new();
         let mut weapon_end = 0;
         let mut component_end = 0;
         for (index, (file, entries)) in self.metadata.iter().zip(layout).enumerate() {
@@ -454,46 +662,44 @@ impl WeaponPackProject {
             }
             weapon_end = entries.weapons.end;
             component_end = entries.components.end;
-            let (name, data_type, _) = file.kind.schema();
-            let path = format!("meta/{index:04}_{name}");
-            files.push_str(&format!("    '{path}',\n"));
-            declarations.push_str(&format!("data_file '{data_type}' '{path}'\n"));
+            let name = file.kind.schema().0;
+            let directory = metadata_group(&mut manifest_groups, file.kind);
+            let path = format!("{directory}/{index:08}_{name}");
             output.insert(path, root.xml()?);
         }
-        let mut added = Self::new(&self.name);
-        ensure!(
-            layout.len() <= self.metadata.len()
-                && weapon_end <= self.weapons.len()
-                && component_end <= self.components.len(),
-            "Invalid imported metadata layout"
-        );
-        added.metadata = self.metadata[layout.len()..].to_vec();
-        added.weapons = self.weapons[weapon_end..].to_vec();
-        added.components = self.components[component_end..].to_vec();
-        for (path, contents) in added.compile_merged()? {
-            if path == "fxmanifest.lua" {
-                continue;
-            }
-            let kind = MetaKind::ALL
-                .into_iter()
-                .find(|kind| path == format!("meta/{}", kind.schema().0))
-                .context("Unknown generated metadata path")?;
-            files.push_str(&format!("    '{path}',\n"));
-            declarations.push_str(&format!("data_file '{}' '{path}'\n", kind.schema().1));
-            output.insert(path, contents);
+        let metadata = self
+            .metadata
+            .get(layout.len()..)
+            .context("Invalid imported metadata layout")?;
+        let weapons = self
+            .weapons
+            .get(weapon_end..)
+            .context("Invalid imported weapon layout")?;
+        let components = self
+            .components
+            .get(component_end..)
+            .context("Invalid imported component layout")?;
+        for (kind, root) in Self::merged_documents(metadata, weapons, components)? {
+            let directory = metadata_group(&mut manifest_groups, kind);
+            let index = output.len();
+            output.insert(
+                format!("{directory}/{index:08}_{}", kind.schema().0),
+                root.xml()?,
+            );
         }
-        output.insert(
-            "fxmanifest.lua".into(),
-            format!("fx_version 'cerulean'\ngame 'gta5'\n\nfiles {{\n{files}}}\n\n{declarations}"),
-        );
+        output.insert("fxmanifest.lua".into(), export_manifest(&manifest_groups));
         Ok(output)
     }
 
-    fn compile_merged(&self) -> Result<BTreeMap<String, String>> {
-        validate_names(self.weapons.iter().map(|entry| &entry.info), "weapon")?;
-        validate_names(self.components.iter().map(|entry| &entry.info), "component")?;
+    fn merged_documents(
+        metadata: &[MetaFile],
+        weapons: &[WeaponEntry],
+        components: &[ComponentEntry],
+    ) -> Result<BTreeMap<MetaKind, Node>> {
+        validate_names(weapons.iter().map(|entry| &entry.info), "weapon")?;
+        validate_names(components.iter().map(|entry| &entry.info), "component")?;
         let mut documents = BTreeMap::new();
-        for file in &self.metadata {
+        for file in metadata {
             ensure!(
                 file.root.tag == file.kind.schema().2,
                 "Unexpected metadata root {}",
@@ -506,8 +712,7 @@ impl WeaponPackProject {
             }
         }
         for (kind, patch) in [(MetaKind::Weapons, false), (MetaKind::WeaponPatch, true)] {
-            let mut entries = self
-                .weapons
+            let mut entries = weapons
                 .iter()
                 .filter(|entry| entry.patch == patch)
                 .peekable();
@@ -523,28 +728,27 @@ impl WeaponPackProject {
             }
             list(&mut groups[0], "Infos").extend(entries.map(|entry| entry.info.clone()));
         }
-        if !self.components.is_empty() {
+        if !components.is_empty() {
             let root = documents
                 .entry(MetaKind::Components)
                 .or_insert_with(|| Node::new(MetaKind::Components.schema().2));
-            list(root, "Infos").extend(self.components.iter().map(|entry| entry.info.clone()));
+            list(root, "Infos").extend(components.iter().map(|entry| entry.info.clone()));
         }
-        let mut manifest = "fx_version 'cerulean'\ngame 'gta5'\n\nfiles {\n".to_owned();
-        let mut declarations = String::new();
+        if let Some(root) = documents.get_mut(&MetaKind::Weapons) {
+            normalize_slots(root)?;
+        }
+        Ok(documents)
+    }
+
+    fn compile_merged(&self) -> Result<BTreeMap<String, String>> {
+        let mut manifest_groups = Vec::new();
         let mut output = BTreeMap::new();
-        for (kind, mut root) in documents {
-            if kind == MetaKind::Weapons {
-                normalize_slots(&mut root)?;
-            }
-            let (name, data_type, _) = kind.schema();
-            let file = format!("meta/{name}");
-            manifest.push_str(&format!("    '{file}',\n"));
-            declarations.push_str(&format!("data_file '{data_type}' '{file}'\n"));
-            output.insert(file, root.xml()?);
+        for (kind, root) in Self::merged_documents(&self.metadata, &self.weapons, &self.components)?
+        {
+            metadata_group(&mut manifest_groups, kind);
+            output.insert(kind.export_path(), root.xml()?);
         }
-        manifest.push_str("}\n\n");
-        manifest.push_str(&declarations);
-        output.insert("fxmanifest.lua".into(), manifest);
+        output.insert("fxmanifest.lua".into(), export_manifest(&manifest_groups));
         Ok(output)
     }
 
@@ -609,33 +813,33 @@ impl WeaponPackProject {
         project_folder: &Path,
         destination: &Path,
         options: BuildOptions,
-    ) -> Result<()> {
+    ) -> Result<ExportGuide> {
         use std::io::Write;
         ensure!(!destination.exists(), "Build destination already exists");
         let parent = destination
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        let scratch = tempfile::tempdir_in(parent)?;
-        let resource = scratch.path().join("resource");
-        self.build(project_folder, &resource, options)?;
+        let name = export_resource_name(destination, true)?;
+        let (files, guide) = self.export_files(name, true, &options)?;
         let mut staged = tempfile::NamedTempFile::new_in(parent)?;
         let mut zip = zip::ZipWriter::new(staged.as_file_mut());
-        for entry in WalkDir::new(&resource).sort_by_file_name() {
-            let entry = entry?;
-            if entry.file_type().is_file() {
-                let name = entry
-                    .path()
-                    .strip_prefix(&resource)?
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                zip.start_file(name, zip::write::SimpleFileOptions::default())?;
-                std::io::copy(&mut fs::File::open(entry.path())?, &mut zip)?;
-            }
+        let file_options = zip::write::SimpleFileOptions::default();
+        for (path, contents) in files {
+            zip.start_file(path, file_options)?;
+            zip.write_all(contents.as_bytes())?;
+        }
+        for asset in &self.assets {
+            asset_name(asset)?;
+            let file = fs::File::open(project_folder.join("assets").join(asset))
+                .with_context(|| format!("Opening project asset {asset}"))?;
+            let mut input = std::io::BufReader::with_capacity(128 * 1024, file);
+            zip.start_file(format!("stream/{asset}"), file_options)?;
+            std::io::copy(&mut input, &mut zip)?;
         }
         zip.finish()?.flush()?;
         staged.persist_noclobber(destination)?;
-        Ok(())
+        Ok(guide)
     }
 
     pub fn build(
@@ -643,8 +847,19 @@ impl WeaponPackProject {
         project_folder: &Path,
         destination: &Path,
         options: BuildOptions,
-    ) -> Result<()> {
-        let output = self.compile()?;
+    ) -> Result<ExportGuide> {
+        let name = export_resource_name(destination, false)?;
+        self.build_resource(project_folder, destination, options, name)
+    }
+
+    fn build_resource(
+        &self,
+        project_folder: &Path,
+        destination: &Path,
+        options: BuildOptions,
+        name: &str,
+    ) -> Result<ExportGuide> {
+        let (output, guide) = self.export_files(name, false, &options)?;
         ensure!(!destination.exists(), "Build destination already exists");
         let parent = destination
             .parent()
@@ -653,8 +868,15 @@ impl WeaponPackProject {
         let staged = tempfile::tempdir_in(parent)?;
         fs::create_dir(staged.path().join("meta"))?;
         fs::create_dir(staged.path().join("stream"))?;
+        let mut directories = BTreeSet::new();
         for (path, contents) in output {
-            fs::write(staged.path().join(path), contents)?;
+            let destination = staged.path().join(path);
+            if let Some(parent) = destination.parent()
+                && directories.insert(parent.to_owned())
+            {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(destination, contents)?;
         }
         for asset in &self.assets {
             asset_name(asset)?;
@@ -664,28 +886,127 @@ impl WeaponPackProject {
             )
             .with_context(|| format!("Copying project asset {asset}"))?;
         }
-        if options.spawn_names || options.ox_inventory {
-            let mut names = String::new();
-            let mut inventory = String::from("return {\n    Weapons = {\n");
-            for weapon in &self.weapons {
-                let name = weapon.info.field("Name");
-                ensure!(
-                    name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
-                    "Invalid spawn name {name}"
-                );
-                names.push_str(&format!("{name}\n"));
-                inventory.push_str(&format!("        ['{name}'] = {{ label = '{name}' }},\n"));
-            }
-            inventory.push_str("    },\n}\n");
-            if options.spawn_names {
-                fs::write(staged.path().join("spawn-names.txt"), names)?;
-            }
-            if options.ox_inventory {
-                fs::write(staged.path().join("ox-weapons.lua"), inventory)?;
-            }
-        }
         fs::rename(staged.path(), destination)?;
-        Ok(())
+        Ok(guide)
+    }
+
+    fn export_files(
+        &self,
+        name: &str,
+        zip: bool,
+        options: &BuildOptions,
+    ) -> Result<(BTreeMap<String, String>, ExportGuide)> {
+        let mut files = self.compile()?;
+        let guide = self.export_guide(name, zip, options)?;
+        files.insert("INSTALL.md".into(), guide.instructions.clone());
+        if options.spawn_names {
+            let names: Vec<_> = self
+                .weapons
+                .iter()
+                .map(|weapon| weapon.info.field("Name"))
+                .collect();
+            files.insert("spawn-names.txt".into(), names.join("\n") + "\n");
+        }
+        if let Some(entries) = &guide.inventory_entries {
+            files.insert("ox-weapons.lua".into(), entries.clone());
+        }
+        Ok((files, guide))
+    }
+
+    fn export_guide(&self, name: &str, zip: bool, options: &BuildOptions) -> Result<ExportGuide> {
+        let target = format!("resources/[weapons]/{name}");
+        let first_step = if zip {
+            format!(
+                "Extract this ZIP into {target}. The fxmanifest.lua file should be directly inside that folder."
+            )
+        } else {
+            format!(
+                "Copy the {name} folder to your server's resources/[weapons] folder. Create [weapons] if needed."
+            )
+        };
+        let mut instructions = format!(
+            "# Install {name}\n\n1. {first_step}\n2. Add the following line to server.cfg and restart the server.\n\n```cfg\nensure {name}\n```\n"
+        );
+        let mut entries = String::from(
+            "-- Paste these entries inside the existing Weapons table in ox_inventory/data/weapons.lua.\n",
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        let mut needs_ammo = Vec::new();
+        if !self.weapons.is_empty() {
+            instructions.push_str("\n## Weapon IDs\n");
+        }
+        for weapon in &self.weapons {
+            let id = weapon.info.field("Name");
+            ensure!(
+                !id.is_empty()
+                    && id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
+                "Invalid weapon ID in export: {id}"
+            );
+            if !seen.insert(id.to_ascii_uppercase()) {
+                continue;
+            }
+            let kind = if weapon.patch {
+                "base override"
+            } else {
+                "add-on"
+            };
+            instructions.push_str(&format!("- `{id}` ({kind})\n"));
+            if !options.ox_inventory || weapon.patch {
+                continue;
+            }
+            let details = options
+                .inventory_items
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| weapon.inventory_item());
+            let label = escape_inventory_label(&details.label);
+            let thrown = weapon.inventory_throwable();
+            let melee = weapon.info.field("FireType").eq_ignore_ascii_case("MELEE")
+                || weapon
+                    .info
+                    .field("Group")
+                    .eq_ignore_ascii_case("GROUP_MELEE");
+            let item = weapon.inventory_ammo();
+            entries.push_str(&format!(
+                "    ['{id}'] = {{\n        label = '{label}',\n        weight = {},\n",
+                details.weight
+            ));
+            if thrown {
+                entries.push_str("        throwable = true,\n");
+            } else {
+                entries.push_str("        durability = 0.05,\n");
+                if let Some(item) = item {
+                    entries.push_str(&format!("        ammoname = '{item}',\n"));
+                } else if !melee {
+                    needs_ammo.push(id);
+                    entries.push_str("        -- Set ammoname to your server's ammo item.\n");
+                }
+            }
+            entries.push_str("    },\n");
+        }
+        let inventory_entries = if options.ox_inventory
+            && self.weapons.iter().any(|weapon| !weapon.patch)
+        {
+            instructions.push_str("\n## ox_inventory\n\n1. Open your server's ox_inventory/data/weapons.lua.\n2. Paste the entries from ox-weapons.lua inside the existing Weapons table. Keep the rest of that file, and update any existing entries with the same ID.\n3. Review the item weights and ammo names for your server, then restart it.\n");
+            if !needs_ammo.is_empty() {
+                instructions.push_str(&format!(
+                    "\nSet the correct ammo item for: {}.\n",
+                    needs_ammo.join(", ")
+                ));
+            }
+            Some(entries)
+        } else {
+            if options.ox_inventory {
+                instructions.push_str("\n## ox_inventory\n\nThis pack has no add-on entries to register. Base overrides keep their existing game IDs.\n");
+            }
+            None
+        };
+        Ok(ExportGuide {
+            instructions,
+            inventory_entries,
+        })
     }
 
     /// Imports a loose weapon replacement and its adjacent streaming assets.
@@ -782,49 +1103,61 @@ impl WeaponPackProject {
                 }
             }
         }
+        let mut patterns = GlobSetBuilder::new();
+        for (_, pattern) in &declarations {
+            patterns.add(
+                GlobBuilder::new(pattern)
+                    .literal_separator(true)
+                    .case_insensitive(true)
+                    .build()?,
+            );
+        }
+        let patterns = patterns.build()?;
         let mut candidates = Vec::new();
+        let mut matches_by_declaration = vec![Vec::new(); declarations.len()];
+        let mut matches = Vec::new();
         for entry in WalkDir::new(resource).min_depth(1).sort_by_file_name() {
             let entry = entry?;
             if entry.file_type().is_file() {
-                candidates.push(entry.path().strip_prefix(resource)?.to_owned());
+                let relative = entry.path().strip_prefix(resource)?;
+                patterns.matches_into(relative, &mut matches);
+                if !matches.is_empty() {
+                    for &declaration in &matches {
+                        matches_by_declaration[declaration].push(candidates.len());
+                    }
+                    candidates.push(relative.to_owned());
+                }
             }
         }
         let asset_index = assets_by_model(&project.assets);
         let mut parsed = BTreeSet::new();
         let mut layout = Vec::new();
-        for (kind, pattern) in declarations {
-            let glob = GlobBuilder::new(&pattern)
-                .literal_separator(true)
-                .case_insensitive(true)
-                .build()?
-                .compile_matcher();
-            let mut matched = false;
-            for relative in &candidates {
-                if glob.is_match(relative) {
-                    matched = true;
-                    if parsed.insert((kind, relative.to_owned())) {
-                        let mut file =
-                            MetaFile::parse(kind, &fs::read_to_string(resource.join(relative))?)
-                                .with_context(|| format!("Parsing {}", relative.display()))?;
-                        layout.push(SourceLayout::capture(
-                            &mut file,
-                            project.weapons.len(),
-                            project.components.len(),
-                        ));
-                        project.add_indexed_metadata(file, &asset_index);
-                    }
-                }
-            }
+        for ((kind, pattern), matches) in declarations.into_iter().zip(matches_by_declaration) {
             ensure!(
-                matched || pattern.contains(['*', '?']),
+                !matches.is_empty() || pattern.contains(['*', '?']),
                 "No files match {pattern}"
             );
+            for index in matches {
+                if !parsed.insert((kind, index)) {
+                    continue;
+                }
+                let relative = &candidates[index];
+                let mut file = MetaFile::parse(kind, &fs::read_to_string(resource.join(relative))?)
+                    .with_context(|| format!("Parsing {}", relative.display()))?;
+                layout.push(SourceLayout::capture(
+                    &mut file,
+                    project.weapons.len(),
+                    project.components.len(),
+                ));
+                project.add_indexed_metadata(file, &asset_index);
+            }
         }
         ensure!(
             !project.metadata.is_empty(),
             "No weapon metadata files matched the manifest"
         );
-        if project.compile_merged().is_err() {
+        if Self::merged_documents(&project.metadata, &project.weapons, &project.components).is_err()
+        {
             project.source_layout = Some(layout);
         }
         project.save(staged.path())?;
@@ -835,10 +1168,12 @@ impl WeaponPackProject {
 
 fn data_files(manifest: &str) -> Result<Vec<(MetaKind, String)>> {
     // Tokenize string literals and comments so commented directives and quoted prose are ignored.
-    let lexer = regex::Regex::new(
+    static LEXER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
         r#"(?s)--\[\[.*?\]\]|--[^\r\n]*|\[\[.*?\]\]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|[A-Za-z_][A-Za-z_0-9]*|[^\s]"#,
-    )?;
-    let tokens: Vec<_> = lexer
+    ).expect("valid manifest token pattern")
+    });
+    let tokens: Vec<_> = LEXER
         .find_iter(manifest)
         .map(|token| token.as_str())
         .filter(|token| !token.starts_with("--"))

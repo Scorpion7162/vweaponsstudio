@@ -48,8 +48,8 @@ fn builds_and_edits_template_weapons() -> anyhow::Result<()> {
     let copy = project.duplicate_weapon(0)?;
     project.rename_weapon(copy, "WEAPON_CUSTOM_ALT")?;
     let compiled = project.compile()?;
-    assert!(compiled["meta/weapons.meta"].contains("SLOT_WEAPON_CUSTOM_ALT"));
-    assert!(compiled["meta/weaponarchetypes.meta"].contains("custom_model"));
+    assert!(compiled["meta/weapons/weapons.meta"].contains("SLOT_WEAPON_CUSTOM_ALT"));
+    assert!(compiled["meta/weaponarchetypes/weaponarchetypes.meta"].contains("custom_model"));
     assert!(compiled["fxmanifest.lua"].contains("Test author\\'s pack"));
     project.remove_weapon(0)?;
     let output = temp.path().join("resource");
@@ -72,8 +72,15 @@ fn saves_portable_assets_and_rotates_snapshots() {
     project.add_asset(&folder, &source).unwrap();
     fs::remove_file(source).unwrap();
     project.save(&folder).unwrap();
+    let manifest = folder.join("project.json");
+    let saved_at = fs::metadata(&manifest).unwrap().modified().unwrap();
+    assert!(!project.autosave(&folder, 0).unwrap());
+    assert_eq!(
+        fs::metadata(&manifest).unwrap().modified().unwrap(),
+        saved_at
+    );
     project.name = "second".into();
-    project.autosave(&folder, 2).unwrap();
+    assert!(project.autosave(&folder, 2).unwrap());
     project.name = "third".into();
     project.autosave(&folder, 2).unwrap();
     project.name = "fourth".into();
@@ -104,14 +111,17 @@ fn merges_weapons_and_keyed_animation_sets() {
     }
     let compiled = project.compile().unwrap();
     assert_eq!(compiled, project.compile().unwrap());
-    let weapons = &compiled["meta/weapons.meta"];
+    let weapons = &compiled["meta/weapons/weapons.meta"];
     assert!(weapons.contains("WEAPON_DEMO_A") && weapons.contains("WEAPON_DEMO_B"));
     assert!(weapons.contains("value=\"301\""));
-    let anim = Node::parse(&compiled["meta/weaponanimations.meta"]).unwrap();
+    let anim = Node::parse(&compiled["meta/weaponanimations/weaponanimations.meta"]).unwrap();
     let sets = &anim.child("WeaponAnimationsSets").unwrap().children;
     assert_eq!(sets.len(), 1);
     assert_eq!(sets[0].child("WeaponAnimations").unwrap().children.len(), 2);
     assert_eq!(compiled["fxmanifest.lua"].matches("data_file").count(), 2);
+    assert!(
+        compiled["fxmanifest.lua"].contains("data_file 'WEAPONINFO_FILE' 'meta/weapons/*.meta'")
+    );
     project.weapons.push(project.weapons[0].clone());
     assert!(project.compile().is_err());
 }
@@ -170,7 +180,7 @@ fn imports_literal_and_glob_declarations_into_editable_project() {
         .build(&destination, &output, BuildOptions::default())
         .unwrap();
     assert!(
-        fs::read_to_string(output.join("meta/weapons.meta"))
+        fs::read_to_string(output.join("meta/weapons/weapons.meta"))
             .unwrap()
             .contains("value=\"27\"")
     );
@@ -181,6 +191,21 @@ fn imports_literal_and_glob_declarations_into_editable_project() {
         .unwrap();
     let mut archive = zip::ZipArchive::new(fs::File::open(zip).unwrap()).unwrap();
     assert!(archive.by_name("fxmanifest.lua").is_ok());
+    use std::io::Read;
+    let mut guide = String::new();
+    archive
+        .by_name("INSTALL.md")
+        .unwrap()
+        .read_to_string(&mut guide)
+        .unwrap();
+    assert!(guide.contains("Extract this ZIP into resources/[weapons]/pack"));
+    assert!(guide.contains("ensure pack"));
+    assert!(
+        fs::read_to_string(output.join("INSTALL.md"))
+            .unwrap()
+            .contains("ensure built")
+    );
+    assert!(archive.by_name("ox-weapons.lua").is_err());
 }
 
 #[test]
@@ -216,7 +241,7 @@ fn replacement_round_trips_aim_offsets_and_patch_manifest() -> anyhow::Result<()
     let resource = temp.path().join("resource");
     project.build(&folder, &resource, Default::default())?;
     let manifest = fs::read_to_string(resource.join("fxmanifest.lua"))?;
-    assert!(manifest.contains("data_file 'WEAPONINFO_FILE_PATCH' 'meta/weapons_patch.meta'"));
+    assert!(manifest.contains("data_file 'WEAPONINFO_FILE_PATCH' 'meta/weapons_patch/*.meta'"));
     let reopened = WeaponPackProject::import(&resource, &temp.path().join("reimport"))?;
     assert!(reopened.weapons[0].patch);
     assert_eq!(
@@ -337,5 +362,174 @@ fn imports_external_nested_resource() -> anyhow::Result<()> {
         project.assets.len(),
         started.elapsed()
     );
+    Ok(())
+}
+
+#[test]
+fn ball_preset_builds_as_an_add_on_throwable() -> anyhow::Result<()> {
+    use vweapons_core::{Archetype, BaseWeapon};
+    let mut project = WeaponPackProject::new("Ball test");
+    let id = "WEAPON_CUSTOM_BALL";
+    project.add_base_weapon(
+        id,
+        Archetype::Throwable,
+        Some(BaseWeapon::Ball),
+        "ball_model",
+        vec![],
+    )?;
+    let entry = &project.weapons[0];
+    assert!(!entry.patch);
+    assert_eq!(entry.info.field("Group"), "GROUP_THROWN");
+    assert_eq!(entry.info.field("FireType"), "PROJECTILE");
+    assert_eq!(entry.info.field("DamageType"), "NONE");
+    let output = project.compile()?;
+    assert!(output["meta/weapons/weapons.meta"].contains("ref=\"AMMO_BALL\""));
+    assert!(output["meta/weaponanimations/weaponanimations.meta"].contains(id));
+    assert!(output["fxmanifest.lua"].contains("WEAPON_ANIMATIONS_FILE"));
+    let temp = tempdir()?;
+    let destination = temp.path().join("ball_pack");
+    let details = project.build(
+        temp.path(),
+        &destination,
+        BuildOptions {
+            ox_inventory: true,
+            inventory_items: [(
+                id.into(),
+                vweapons_core::InventoryItem {
+                    label: "Lump of Coal".into(),
+                    weight: 150,
+                },
+            )]
+            .into(),
+            ..BuildOptions::default()
+        },
+    )?;
+    let entries = fs::read_to_string(destination.join("ox-weapons.lua"))?;
+    assert_eq!(details.inventory_entries.as_deref(), Some(entries.as_str()));
+    assert!(
+        entries
+            .contains("label = 'Lump of Coal',\n        weight = 150,\n        throwable = true,")
+    );
+    assert!(!entries.contains("ammoname"));
+    assert!(entries.contains("throwable = true"));
+    assert!(!entries.contains("return {"));
+    assert!(
+        details
+            .instructions
+            .contains("inside the existing Weapons table")
+    );
+    assert!(details.instructions.contains("ensure ball_pack"));
+    Ok(())
+}
+
+#[test]
+fn named_presets_keep_their_starting_values() -> anyhow::Result<()> {
+    use vweapons_core::{Archetype, BaseWeapon};
+    let mut project = WeaponPackProject::new("Preset test");
+    project.add_base_weapon(
+        "WEAPON_CUSTOM50",
+        Archetype::Pistol,
+        Some(BaseWeapon::Pistol50),
+        "demo",
+        vec![],
+    )?;
+    project.add_base_weapon(
+        "WEAPON_CUSTOM_BAT",
+        Archetype::Melee,
+        Some(BaseWeapon::Bat),
+        "bat",
+        vec![],
+    )?;
+    assert_eq!(project.weapons[0].inventory_ammo(), Some("ammo-50"));
+    assert_eq!(project.weapons[1].inventory_ammo(), None);
+    let pistol = &project.weapons[0].info;
+    let bat = &project.weapons[1].info;
+    assert_eq!(pistol.field("Audio"), "AUDIO_ITEM_PISTOL50");
+    for (field, expected) in [
+        ("Damage", "51"),
+        ("ClipSize", "9"),
+        ("TimeBetweenShots", "0.520000"),
+        ("AccuracySpread", "1"),
+    ] {
+        assert_eq!(pistol.child(field).unwrap().attributes[0].1, expected);
+    }
+    assert_eq!(bat.field("FireType"), "MELEE");
+    assert_eq!(bat.child("Damage").unwrap().attributes[0].1, "0");
+    assert_eq!(bat.child("ForceHitPed").unwrap().attributes[0].1, "150");
+    assert_eq!(
+        bat.child("NetworkPlayerDamageModifier").unwrap().attributes[0].1,
+        "1"
+    );
+    project.weapons[0]
+        .info
+        .children
+        .iter_mut()
+        .find(|field| field.tag == "Audio")
+        .unwrap()
+        .text = "AUDIO_ITEM_PISTOL".into();
+    let temp = tempdir()?;
+    let export = project.build(
+        temp.path(),
+        &temp.path().join("ammo-test"),
+        BuildOptions {
+            ox_inventory: true,
+            ..BuildOptions::default()
+        },
+    )?;
+    assert!(
+        export
+            .inventory_entries
+            .unwrap()
+            .contains("ammoname = 'ammo-50'")
+    );
+    Ok(())
+}
+
+#[test]
+fn exports_conflicting_component_files_with_ordered_globs() -> anyhow::Result<()> {
+    let temp = tempdir()?;
+    let source = temp.path().join("source");
+    fs::create_dir(&source)?;
+    let component = |bone: &str| {
+        format!(
+            "<CWeaponComponentInfoBlob><Infos><Item type=\"CWeaponComponentInfo\"><Name>COMPONENT_SHARED</Name><WeaponAttachBone>{bone}</WeaponAttachBone></Item></Infos></CWeaponComponentInfoBlob>"
+        )
+    };
+    for (file, bone) in [
+        ("a.meta", "WAPClip"),
+        ("b.meta", "WAPScop"),
+        ("c.meta", "WAPGrip"),
+    ] {
+        fs::write(source.join(file), component(bone))?;
+    }
+    fs::write(source.join("weapon.meta"), weapon("WEAPON_DEMO"))?;
+    fs::write(
+        source.join("fxmanifest.lua"),
+        "
+data_file 'WEAPONCOMPONENTSINFO_FILE' 'a.meta'
+data_file 'WEAPONCOMPONENTSINFO_FILE' 'b.meta'
+data_file 'WEAPONINFO_FILE' 'weapon.meta'
+data_file 'WEAPONCOMPONENTSINFO_FILE' 'c.meta'
+",
+    )?;
+    let folder = temp.path().join("project");
+    let project = WeaponPackProject::import(&source, &folder)?;
+    let destination = temp.path().join("export");
+    project.build(&folder, &destination, BuildOptions::default())?;
+    let manifest = fs::read_to_string(destination.join("fxmanifest.lua"))?;
+    assert_eq!(manifest.matches("data_file").count(), 3);
+    assert!(
+        manifest.contains("data_file 'WEAPONCOMPONENTSINFO_FILE' 'meta/weaponcomponents/*.meta'")
+    );
+    assert_eq!(
+        fs::read_dir(destination.join("meta/weaponcomponents"))?
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().is_file())
+            .count(),
+        2
+    );
+    let reimported = WeaponPackProject::import(&destination, &temp.path().join("reimported"))?;
+    assert_eq!(reimported.components, project.components);
+    assert_eq!(reimported.weapons.len(), 1);
     Ok(())
 }
