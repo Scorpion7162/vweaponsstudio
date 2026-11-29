@@ -946,6 +946,18 @@ impl Editor {
                     }),
             )
             .child(self.texture_options(cx))
+            .child(button("batch-generate-mips",
+                if self.texture_batch_mips { "check" } else { "refresh" },
+                if self.texture_batch_mips { "Generate mipmaps: On" } else { "Generate mipmaps: Off" })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.texture_batch_mips = !this.texture_batch_mips;
+                    cx.notify();
+                })))
+            .when(self.texture_batch_mips, |panel| panel.child(
+                div().text_size(px(12.)).text_color(rgb(theme_color(MUTED)))
+                    .child("Targets 9 levels or more after resizing. Each level halves both dimensions. Small textures or limited space can yield fewer.")
+            ))
+
             .when(!valid, |panel| {
                 panel.child("Enter a percentage from 0 to 99.")
             })
@@ -1075,6 +1087,43 @@ impl Editor {
                                     texture.width, texture.height, texture.levels
                                 )),
                         )
+                        .when(texture.can_generate_mips, |row| {
+                            let full_asset = asset.clone();
+                            let half_asset = asset.clone();
+                            row.child(
+                                button(("generate-mips", index), "refresh", "Generate mipmaps")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let result = this.queue_mip_generation(
+                                            full_asset.clone(),
+                                            index,
+                                            false,
+                                        );
+                                        this.report(result, cx);
+                                    })),
+                            )
+                            .when(
+                                texture.width.min(texture.height) >= 16,
+                                |row| {
+                                    row.child(
+                                        button(
+                                            ("generate-half-mips", index),
+                                            "refresh",
+                                            "Generate at half size",
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                let result = this.queue_mip_generation(
+                                                    half_asset.clone(),
+                                                    index,
+                                                    true,
+                                                );
+                                                this.report(result, cx);
+                                            }),
+                                        ),
+                                    )
+                                },
+                            )
+                        })
                         .when(texture.can_reduce || texture.can_convert, |row| {
                             row.child(
                                 button(("reduce-texture", index), "refresh", "Optimise texture")

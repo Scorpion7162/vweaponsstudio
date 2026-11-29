@@ -17,6 +17,7 @@ pub struct TextureInfo {
     pub can_reduce: bool,
     pub format: String,
     pub can_convert: bool,
+    pub can_generate_mips: bool,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -25,6 +26,18 @@ pub enum TextureCompression {
     Keep,
     Dxt1,
     Dxt5,
+}
+
+fn block_format(format: &str) -> Option<texpresso::Format> {
+    use texpresso::Format;
+    match format {
+        "DXT1" => Some(Format::Bc1),
+        "DXT3" => Some(Format::Bc2),
+        "DXT5" => Some(Format::Bc3),
+        "ATI1" => Some(Format::Bc4),
+        "ATI2" => Some(Format::Bc5),
+        _ => None,
+    }
 }
 
 struct Texture {
@@ -74,6 +87,16 @@ impl Resource {
             .take(size as u64 + 1)
             .read_to_end(&mut data)?;
         ensure!(data.len() == size, "Unexpected resource size");
+        Self::from_data(header, data, system, graphics, drawable)
+    }
+
+    fn from_data(
+        header: [u8; 16],
+        data: Vec<u8>,
+        system: usize,
+        graphics: usize,
+        drawable: bool,
+    ) -> Result<Self> {
         let mut textures = Vec::new();
         for (index, offset) in ydr::texture_offsets(&data[..system], drawable)?
             .into_iter()
@@ -125,6 +148,13 @@ impl Resource {
                     levels,
                     can_reduce,
                     format: String::from_utf8_lossy(&format).into_owned(),
+                    can_generate_mips: depth == 1
+                        && levels > 0
+                        && width >= 8
+                        && height >= 8
+                        && width.is_power_of_two()
+                        && height.is_power_of_two()
+                        && block.is_some_and(|bytes| stride == width as usize * bytes / 16),
                     can_convert: depth == 1 && matches!(&format, b"DXT1" | b"DXT3" | b"DXT5"),
                 },
                 offset,
@@ -139,6 +169,138 @@ impl Resource {
             system,
             textures,
         })
+    }
+
+    fn extend_mips(&mut self, index: usize) -> Result<()> {
+        self.generate_mips_inner(index, false, true)
+    }
+
+    fn generate_mips(&mut self, index: usize, halve: bool) -> Result<()> {
+        self.generate_mips_inner(index, halve, false)
+    }
+
+    fn generate_mips_inner(&mut self, index: usize, halve: bool, extend_only: bool) -> Result<()> {
+        let texture = self
+            .textures
+            .get(index)
+            .context("Texture no longer exists")?;
+        let info = &texture.info;
+        ensure!(
+            info.can_generate_mips && info.levels <= 16,
+            "Unsupported mipmap layout"
+        );
+        let format = block_format(&info.format).context("Unsupported texture compression")?;
+        let (width, height) = (usize::from(info.width), usize::from(info.height));
+        ensure!(
+            width * height <= 16 * 1024 * 1024,
+            "Texture is too large to regenerate"
+        );
+        ensure!(
+            !halve || width.min(height) >= 16,
+            "Texture is too small to generate mipmaps at half size"
+        );
+        let full_levels = (width.min(height).ilog2() - 1) as u8 - u8::from(halve);
+        let top_size = texture.stride * height;
+        let old_size: usize = (0..info.levels).map(|level| top_size >> (2 * level)).sum();
+        let start = self.system + texture.graphics;
+        ensure!(
+            start + old_size <= self.data.len(),
+            "Invalid texture pixel bounds"
+        );
+        ensure!(
+            !self.textures.iter().any(|other| {
+                other.info.index != index
+                    && (texture.graphics..texture.graphics + old_size).contains(&other.graphics)
+            }),
+            "This texture shares pixel storage with another texture"
+        );
+
+        let standalone = u32::from_le_bytes(read(&self.header, 4)?) == 13;
+        let next_start = self
+            .textures
+            .iter()
+            .filter(|other| other.graphics > texture.graphics)
+            .map(|other| self.system + other.graphics)
+            .min()
+            .unwrap_or(self.data.len());
+        let capacity = if standalone {
+            old_size
+                + self.data[start + old_size..next_start]
+                    .iter()
+                    .take_while(|byte| **byte == 0)
+                    .count()
+        } else {
+            old_size
+        };
+        let new_top = top_size >> (2 * u8::from(halve));
+        let levels = (2..=full_levels)
+            .rev()
+            .find(|&levels| {
+                (0..levels)
+                    .map(|level| new_top >> (2 * level))
+                    .sum::<usize>()
+                    <= capacity
+            })
+            .context("No room for smaller mip levels. Try generating at half size.")?;
+
+        ensure!(
+            !extend_only || levels > info.levels,
+            "No additional mip levels fit"
+        );
+        let mut rgba = vec![0; width * height * 4];
+        format.decompress(
+            &self.data[start..start + top_size],
+            width,
+            height,
+            &mut rgba,
+        );
+        let (mut w, mut h) = (width, height);
+        let mut output = Vec::new();
+        if !halve {
+            output.extend_from_slice(&self.data[start..start + top_size]);
+        }
+        for _ in 0..levels - u8::from(!halve) {
+            let mut smaller = vec![0; w * h];
+            for y in 0..h / 2 {
+                for x in 0..w / 2 {
+                    let offset = (y * 2 * w + x * 2) * 4;
+                    for channel in 0..4 {
+                        let base = offset + channel;
+                        let sum = u16::from(rgba[base])
+                            + u16::from(rgba[base + 4])
+                            + u16::from(rgba[base + w * 4])
+                            + u16::from(rgba[base + w * 4 + 4]);
+                        smaller[(y * (w / 2) + x) * 4 + channel] = ((sum + 2) / 4) as u8;
+                    }
+                }
+            }
+            rgba = smaller;
+            w /= 2;
+            h /= 2;
+            let offset = output.len();
+            output.resize(offset + format.compressed_size(w, h), 0);
+            format.compress(
+                &rgba,
+                w,
+                h,
+                texpresso::Params::default(),
+                &mut output[offset..],
+            );
+        }
+        self.data[start..start + output.len()].copy_from_slice(&output);
+        if output.len() < old_size {
+            self.data[start + output.len()..start + old_size].fill(0);
+        }
+        let shift = usize::from(halve);
+        let offset = texture.offset;
+        self.data[offset + 0x50..offset + 0x52]
+            .copy_from_slice(&(info.width >> shift).to_le_bytes());
+        self.data[offset + 0x52..offset + 0x54]
+            .copy_from_slice(&(info.height >> shift).to_le_bytes());
+        self.data[offset + 0x56..offset + 0x58]
+            .copy_from_slice(&((texture.stride >> shift) as u16).to_le_bytes());
+        self.data[offset + 0x5d] = levels;
+        Ok(())
     }
 
     fn optimise(
@@ -314,6 +476,83 @@ impl WeaponPackProject {
         if !changed {
             return Ok(None);
         }
+        Self::write_texture_asset(folder, asset, resource).map(Some)
+    }
+
+    /// Returns whether the dictionary changed and how many textures remain below nine levels.
+    pub fn optimise_ytd_with_mips(
+        &self,
+        folder: &Path,
+        asset: &str,
+        compression: TextureCompression,
+        reduction: u8,
+    ) -> Result<(bool, usize)> {
+        const MIN_MIP_LEVELS: u8 = 9;
+        asset_name(asset)?;
+        ensure!(self.assets.contains(asset), "Asset is not in this project");
+        ensure!(
+            reduction < 100,
+            "Enter a reduction between 0 and 99 percent"
+        );
+        let mut resource = Resource::load(&folder.join("assets").join(asset))?;
+        ensure!(
+            u32::from_le_bytes(read(&resource.header, 4)?) == 13,
+            "Expected a YTD dictionary"
+        );
+        let mut changed = false;
+        for index in 0..resource.textures.len() {
+            changed |= resource.optimise(index, compression, reduction)?;
+        }
+        if changed {
+            let graphics = resource.data.len() - resource.system;
+            resource = Resource::from_data(
+                resource.header,
+                resource.data,
+                resource.system,
+                graphics,
+                false,
+            )?;
+        }
+        let mut below_target = 0;
+        for index in 0..resource.textures.len() {
+            let texture = &resource.textures[index];
+            let original = texture.info.levels;
+            if original >= MIN_MIP_LEVELS {
+                continue;
+            }
+            let offset = texture.offset + 0x5d;
+            if texture.info.can_generate_mips && resource.extend_mips(index).is_ok() {
+                changed = true;
+            }
+            below_target += usize::from(resource.data[offset] < MIN_MIP_LEVELS);
+        }
+        if changed {
+            Self::write_texture_asset(folder, asset, resource)?;
+        }
+        Ok((changed, below_target))
+    }
+
+    pub fn generate_texture_mips(
+        &self,
+        folder: &Path,
+        asset: &str,
+        index: usize,
+        halve: bool,
+    ) -> Result<Vec<TextureInfo>> {
+        asset_name(asset)?;
+        ensure!(self.assets.contains(asset), "Asset is not in this project");
+        let mut resource = Resource::load(&folder.join("assets").join(asset))?;
+        resource.generate_mips(index, halve)?;
+        Self::write_texture_asset(folder, asset, resource)
+    }
+
+    fn write_texture_asset(
+        folder: &Path,
+        asset: &str,
+        resource: Resource,
+    ) -> Result<Vec<TextureInfo>> {
+        let assets = folder.join("assets");
+        let path = assets.join(asset);
         let suffix = if path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("ydr"))
@@ -341,15 +580,45 @@ impl WeaponPackProject {
             copy.persist_noclobber(original)?;
         }
         staged.persist(path)?;
-        Ok(Some(
-            verified.textures.into_iter().map(|t| t.info).collect(),
-        ))
+        Ok(verified.textures.into_iter().map(|t| t.info).collect())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mip_extension_halves_to_nine_levels() -> Result<()> {
+        let mut header = [0; 16];
+        header[4..8].copy_from_slice(&13u32.to_le_bytes());
+        let mut resource = Resource {
+            header,
+            data: vec![0; 512 + (1 << 20)],
+            system: 512,
+            textures: vec![Texture {
+                info: TextureInfo {
+                    index: 0,
+                    name: "diffuse".into(),
+                    width: 1024,
+                    height: 1024,
+                    levels: 1,
+                    can_reduce: false,
+                    format: "DXT1".into(),
+                    can_convert: true,
+                    can_generate_mips: true,
+                },
+                offset: 0,
+                graphics: 0,
+                stride: 512,
+                block: Some(8),
+            }],
+        };
+        resource.extend_mips(0)?;
+        assert_eq!(resource.data[0x5d], 9);
+        assert_eq!(u16::from_le_bytes(read(&resource.data, 0x50)?), 1024);
+        Ok(())
+    }
 
     #[test]
     fn optimises_selected_and_embedded_textures_with_original_backup() -> Result<()> {
@@ -408,6 +677,19 @@ mod tests {
             assert_eq!(
                 fs::read(folder.path().join(".texture-backups").join(asset))?,
                 original
+            );
+            fs::write(&path, &original)?;
+            let regenerated = project.generate_texture_mips(folder.path(), asset, 0, false)?;
+            let expected = if version == 13 { 3 } else { 2 };
+            assert_eq!(
+                (regenerated[0].width, regenerated[0].levels),
+                (16, expected)
+            );
+
+            let halved = project.generate_texture_mips(folder.path(), asset, 0, true)?;
+            assert_eq!(
+                (halved[0].width, halved[0].height, halved[0].levels),
+                (8, 8, 2)
             );
         }
         Ok(())

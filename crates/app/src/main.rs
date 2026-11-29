@@ -59,6 +59,7 @@ struct Editor {
     attachment_picker: Option<(usize, usize)>,
     texture_asset: Option<String>,
     texture_compression: vweapons_core::TextureCompression,
+    texture_batch_mips: bool,
     texture_reduction: String,
     texture_reduction_edit: bool,
     texture_entries: Vec<vweapons_core::TextureInfo>,
@@ -708,6 +709,7 @@ impl Editor {
             .filter(|value| *value < 100)
             .context("Enter a reduction between 0 and 99 percent in the texture settings")?;
         let compression = self.texture_compression;
+        let generate_mips = self.texture_batch_mips;
         let (folder, project) = (folder.clone(), project.clone());
         self.texture_asset = None;
         self.texture_entries.clear();
@@ -717,11 +719,21 @@ impl Editor {
             let mut updated = 0;
             let mut unchanged = 0;
             let mut errors = Vec::new();
+            let mut below_target = 0;
             for asset in files {
-                match project.optimise_texture_asset(&folder, &asset, None, compression, reduction)
-                {
-                    Ok(Some(_)) => updated += 1,
-                    Ok(None) => unchanged += 1,
+                let result = if generate_mips {
+                    project.optimise_ytd_with_mips(&folder, &asset, compression, reduction)
+                } else {
+                    project
+                        .optimise_texture_asset(&folder, &asset, None, compression, reduction)
+                        .map(|result| (result.is_some(), 0))
+                };
+                match result {
+                    Ok((changed, shortfall)) => {
+                        updated += usize::from(changed);
+                        unchanged += usize::from(!changed);
+                        below_target += shortfall;
+                    }
                     Err(error) => errors.push(format!("{asset}: {error:#}")),
                 }
             }
@@ -729,10 +741,32 @@ impl Editor {
                 "YTD optimisation: {updated} updated, {unchanged} unchanged, {} failed",
                 errors.len()
             );
+            if generate_mips {
+                summary.push_str(&format!(" | {below_target} textures below 9 mip levels"));
+            }
             if let Some(first) = errors.first() {
                 summary.push_str(&format!(" | {first}"));
             }
             Ok(JobResult::TextureBatch(summary))
+        }));
+        Ok(())
+    }
+
+    fn queue_mip_generation(&mut self, asset: String, index: usize, halve: bool) -> Result<()> {
+        ensure!(
+            !self.busy && !self.transferring,
+            "Wait for the current project operation"
+        );
+        let (folder, project) = self
+            .project
+            .as_ref()
+            .context("Open a project first")?
+            .clone();
+        self.status = "Generating mipmaps...".into();
+        self.job = Some(Box::new(move || {
+            Ok(JobResult::Textures(
+                project.generate_texture_mips(&folder, &asset, index, halve)?,
+            ))
         }));
         Ok(())
     }
@@ -1369,6 +1403,7 @@ fn main() -> Result<()> {
                         attachment_picker: None,
                         texture_asset: None,
                         texture_compression: Default::default(),
+                        texture_batch_mips: false,
                         texture_reduction: "50".into(),
                         texture_reduction_edit: false,
                         texture_entries: Vec::new(),
