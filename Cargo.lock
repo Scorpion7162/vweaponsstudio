@@ -6032,7 +6032,7 @@ dependencies = [
 
 [[package]]
 name = "vweapons-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "embed-resource",
@@ -6050,7 +6050,7 @@ dependencies = [
 
 [[package]]
 name = "vweapons-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "flate2",
