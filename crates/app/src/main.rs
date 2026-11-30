@@ -16,10 +16,28 @@ use workbench::{Drawer, Menu};
 
 type Job = Box<dyn FnOnce() -> Result<JobResult> + Send>;
 
+// Background readers retain their own consistent view. An edit copies the project
+// only when another task still owns that version.
+#[derive(Clone)]
+struct ProjectSnapshot(std::sync::Arc<WeaponPackProject>);
+
+impl std::ops::Deref for ProjectSnapshot {
+    type Target = WeaponPackProject;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ProjectSnapshot {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+
 enum JobResult {
     Opened(PathBuf, WeaponPackProject),
-    Updated(WeaponPackProject, String, bool),
-    Added(WeaponPackProject, usize, bool),
+    Updated(ProjectSnapshot, String, bool),
+    Added(ProjectSnapshot, usize, bool),
     Saved(
         std::collections::BTreeMap<String, String>,
         Vec<String>,
@@ -89,7 +107,7 @@ struct Editor {
     refresh_pending: bool,
     preview: Option<(Drawer, std::sync::Arc<Vec<String>>, usize)>,
     job: Option<Job>,
-    project: Option<(PathBuf, WeaponPackProject)>,
+    project: Option<(PathBuf, ProjectSnapshot)>,
     selected: usize,
     components: bool,
     advanced: bool,
@@ -161,7 +179,7 @@ impl Editor {
         }
         self.components = project.weapons.is_empty() && !project.components.is_empty();
         self.render_cache.clear();
-        self.project = Some((folder, project));
+        self.project = Some((folder, ProjectSnapshot(std::sync::Arc::new(project))));
         self.finished_export = None;
         self.export_options.inventory_items.clear();
         self.inventory_edit = None;
@@ -1100,7 +1118,7 @@ impl Editor {
             return;
         }
         if shortcut_modifier(&key.modifiers) && key.key == "f" && self.project.is_some() {
-            window.focus(&self.filter_focus);
+            window.focus(&self.filter_focus, cx);
             cx.notify();
             return;
         }
@@ -1108,7 +1126,7 @@ impl Editor {
             match key.key.as_str() {
                 "escape" => {
                     self.weapon_filter.clear();
-                    window.focus(&self.focus);
+                    window.focus(&self.focus, cx);
                 }
                 "backspace" => {
                     self.weapon_filter.pop();
@@ -1509,18 +1527,7 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     {
         windows_startup::record_startup_panic();
-        if let Err(error) = windows_startup::check() {
-            let detail = format!("{error:#}");
-            let file = windows_startup::startup_log_path();
-            windows_startup::log_startup(&detail);
-            rfd::MessageDialog::new()
-                .set_title("vWeapons Studio could not start")
-                .set_level(rfd::MessageLevel::Error)
-                .set_description(format!("{detail}\n\nDiagnostic log: {}", file.display()))
-                .show();
-            return Err(error);
-        }
-        windows_startup::log_startup("DirectWrite preflight passed. Starting GPUI.");
+        // GPUI initializes DirectWrite. The full diagnostic is available via --check-windows.
     }
     Application::new().with_assets(icons::Icons).run(move |cx| {
         cx.intercept_keystrokes(|event, window, cx| {
@@ -1546,7 +1553,7 @@ fn main() -> Result<()> {
                 window.set_window_title("vWeapons Studio");
                 let editor = cx.new(|cx| {
                     let focus = cx.focus_handle();
-                    window.focus(&focus);
+                    window.focus(&focus, cx);
                     let mut editor = Editor {
                         focus,
                         preferences: Preferences::load(),

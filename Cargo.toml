@@ -8,4 +8,4 @@ version = "0.1.3"
 edition = "2024"
 
 [workspace.dependencies]
-gpui = { git = "https://github.com/zed-industries/zed", rev = "fda162bf3d9a11d18e07cbf2b488829450135d34" }
+gpui = { git = "https://github.com/zed-industries/zed", rev = "8e04d034a0633e2f588d813d52f8823b93cd331e" }

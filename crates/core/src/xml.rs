@@ -70,9 +70,10 @@ impl Node {
                     }
                 }
                 Event::End(_) => {
-                    let node = stack
+                    let mut node = stack
                         .pop()
                         .ok_or_else(|| anyhow::anyhow!("Unexpected closing tag"))?;
+                    node.normalize_text()?;
                     stack
                         .last_mut()
                         .unwrap_or(&mut document)
@@ -107,25 +108,31 @@ impl Node {
             stack.is_empty() && document.children.len() == 1 && document.text.trim().is_empty(),
             "Expected one complete XML root"
         );
-        let mut root = document.children.pop().unwrap();
-        root.normalize()?;
-        Ok(root)
+        Ok(document.children.pop().unwrap())
     }
 
-    fn normalize(&mut self) -> Result<()> {
-        self.text = self.text.trim().to_owned();
+    fn normalize_text(&mut self) -> Result<()> {
+        let trimmed = self.text.trim();
+        if trimmed.len() != self.text.len() {
+            self.text = trimmed.to_owned();
+        }
         ensure!(
             self.children.is_empty() || self.text.is_empty(),
             "Mixed XML content in {}",
             self.tag
         );
-        for child in &mut self.children {
-            child.normalize()?;
-        }
         Ok(())
     }
 
     pub fn xml(&self) -> Result<String> {
+        self.xml_with_entries(None, &[])
+    }
+
+    pub(crate) fn xml_with_entries(
+        &self,
+        parent: Option<&Node>,
+        entries: &[&Node],
+    ) -> Result<String> {
         let mut writer = Writer::new_with_indent(Vec::new(), b' ', 2);
         writer.write_event(Event::Decl(quick_xml::events::BytesDecl::new(
             "1.0",
@@ -133,13 +140,19 @@ impl Node {
             None,
         )))?;
         let mut start = BytesStart::new(String::with_capacity(128));
-        self.write(&mut writer, &mut start)?;
+        self.write(&mut writer, &mut start, parent, entries)?;
         let mut bytes = writer.into_inner();
         bytes.push(b'\n');
         Ok(String::from_utf8(bytes)?)
     }
 
-    fn write(&self, writer: &mut Writer<Vec<u8>>, scratch: &mut BytesStart<'_>) -> Result<()> {
+    fn write(
+        &self,
+        writer: &mut Writer<Vec<u8>>,
+        scratch: &mut BytesStart<'_>,
+        parent: Option<&Node>,
+        entries: &[&Node],
+    ) -> Result<()> {
         let start = if self.attributes.is_empty() {
             BytesStart::new(&self.tag)
         } else {
@@ -149,7 +162,12 @@ impl Node {
             }
             scratch.borrow()
         };
-        if self.children.is_empty() && self.text.is_empty() {
+        let additional = if parent.is_some_and(|node| std::ptr::eq(node, self)) {
+            entries
+        } else {
+            &[]
+        };
+        if self.children.is_empty() && self.text.is_empty() && additional.is_empty() {
             writer.write_event(Event::Empty(start))?;
         } else {
             writer.write_event(Event::Start(start))?;
@@ -157,7 +175,10 @@ impl Node {
                 writer.write_event(Event::Text(BytesText::new(&self.text)))?;
             }
             for child in &self.children {
-                child.write(writer, scratch)?;
+                child.write(writer, scratch, parent, entries)?;
+            }
+            for child in additional {
+                child.write(writer, scratch, None, &[])?;
             }
             writer.write_event(Event::End(BytesEnd::new(&self.tag)))?;
         }

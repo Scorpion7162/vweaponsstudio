@@ -601,7 +601,7 @@ impl Editor {
                     control("focus-filter", format!("Filter weapons   {SHORTCUT_KEY}+F")).on_click(
                         cx.listener(|this, _, window, cx| {
                             this.menu = None;
-                            window.focus(&this.filter_focus);
+                            window.focus(&this.filter_focus, cx);
                             cx.notify();
                         }),
                     ),
@@ -821,7 +821,7 @@ impl Editor {
                                             }
                                             this.inventory_edit =
                                                 Some((id.clone(), weight, original.clone(), true));
-                                            window.focus(&this.focus);
+                                            window.focus(&this.focus, cx);
                                             cx.notify();
                                         },
                                     ))
@@ -1653,7 +1653,7 @@ impl Editor {
                     .collect()
             }),
         )
-        .track_scroll(self.weapon_scroll.clone())
+        .track_scroll(&self.weapon_scroll)
         .flex_1()
         .min_h_0();
         let mut asset_tools = div().flex().flex_wrap().gap_1();
@@ -1764,13 +1764,13 @@ impl Editor {
                                 |this, _, window, cx| {
                                     this.weapon_filter.clear();
                                     this.weapon_scroll.scroll_to_item(0, ScrollStrategy::Top);
-                                    window.focus(&this.filter_focus);
+                                    window.focus(&this.filter_focus, cx);
                                     cx.notify();
                                 },
                             )))
                         })
                         .on_click(cx.listener(|this, _, window, cx| {
-                            window.focus(&this.filter_focus);
+                            window.focus(&this.filter_focus, cx);
                             cx.notify();
                         })),
                 ),
@@ -1840,7 +1840,7 @@ impl Editor {
             name: String::new(),
             replace: false,
         });
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
@@ -1921,6 +1921,7 @@ impl Editor {
             );
         }
         let move_selection = self.selected_entries.contains(&(false, source));
+        let project: &mut WeaponPackProject = project;
         for (index, weapon) in project.weapons.iter_mut().enumerate() {
             if weapon.patch != patch
                 || (index != source
@@ -2057,7 +2058,7 @@ impl Editor {
                     div()
                         .id("weapon-folder-name")
                         .cursor_text()
-                        .on_click(cx.listener(|this, _, window, _| window.focus(&this.focus)))
+                        .on_click(cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)))
                         .my_2()
                         .p_2()
                         .rounded_md()
@@ -2137,7 +2138,7 @@ impl Editor {
                             this.open_section = Some(Section::General);
                             this.replace_on_type = true;
                             this.choices_open = false;
-                            window.focus(&this.focus);
+                            window.focus(&this.focus, cx);
                         }
                         cx.notify();
                     },
@@ -2147,7 +2148,7 @@ impl Editor {
                 menu.child(control("change-sidebar-class", "Change class...").on_click(
                     cx.listener(|this, _, window, cx| {
                         this.organise_menu = Some(OrganiseMenu::Class);
-                        window.focus(&this.focus);
+                        window.focus(&this.focus, cx);
                         cx.notify();
                     }),
                 ))
@@ -2155,7 +2156,7 @@ impl Editor {
                     control("move-sidebar-folder", "Move to folder...").on_click(cx.listener(
                         |this, _, window, cx| {
                             this.organise_menu = Some(OrganiseMenu::Move);
-                            window.focus(&this.focus);
+                            window.focus(&this.focus, cx);
                             cx.notify();
                         },
                     )),
@@ -2502,7 +2503,7 @@ impl Editor {
                                     cx.listener(|this, _, window, cx| {
                                         this.choices_open = false;
                                         this.replace_on_type = true;
-                                        window.focus(&this.focus);
+                                        window.focus(&this.focus, cx);
                                         cx.notify();
                                     }),
                                 ),
@@ -2556,7 +2557,7 @@ impl Editor {
                                     decimals,
                                     moved: false,
                                 });
-                                window.focus(&this.focus);
+                                window.focus(&this.focus, cx);
                                 cx.stop_propagation();
                                 cx.notify();
                             }),
@@ -2620,7 +2621,7 @@ impl Editor {
                                             this.choices_open = has_choices;
                                             this.rpm_edit = false;
                                             this.preview = None;
-                                            window.focus(&this.focus);
+                                            window.focus(&this.focus, cx);
                                             cx.notify();
                                         },
                                     )),

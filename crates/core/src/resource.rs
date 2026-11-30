@@ -684,7 +684,7 @@ impl WeaponPackProject {
             let index = output.len();
             output.insert(
                 format!("{directory}/{index:08}_{}", kind.schema().0),
-                root.xml()?,
+                merged_xml(kind, &root, weapons, components)?,
             );
         }
         output.insert("fxmanifest.lua".into(), export_manifest(&manifest_groups));
@@ -712,11 +712,7 @@ impl WeaponPackProject {
             }
         }
         for (kind, patch) in [(MetaKind::Weapons, false), (MetaKind::WeaponPatch, true)] {
-            let mut entries = weapons
-                .iter()
-                .filter(|entry| entry.patch == patch)
-                .peekable();
-            if entries.peek().is_none() {
+            if !weapons.iter().any(|entry| entry.patch == patch) {
                 continue;
             }
             let root = documents
@@ -726,13 +722,13 @@ impl WeaponPackProject {
             if groups.is_empty() {
                 groups.push(Node::new("Item"));
             }
-            list(&mut groups[0], "Infos").extend(entries.map(|entry| entry.info.clone()));
+            list(&mut groups[0], "Infos");
         }
         if !components.is_empty() {
             let root = documents
                 .entry(MetaKind::Components)
                 .or_insert_with(|| Node::new(MetaKind::Components.schema().2));
-            list(root, "Infos").extend(components.iter().map(|entry| entry.info.clone()));
+            list(root, "Infos");
         }
         if let Some(root) = documents.get_mut(&MetaKind::Weapons) {
             normalize_slots(root)?;
@@ -746,7 +742,10 @@ impl WeaponPackProject {
         for (kind, root) in Self::merged_documents(&self.metadata, &self.weapons, &self.components)?
         {
             metadata_group(&mut manifest_groups, kind);
-            output.insert(kind.export_path(), root.xml()?);
+            output.insert(
+                kind.export_path(),
+                merged_xml(kind, &root, &self.weapons, &self.components)?,
+            );
         }
         output.insert("fxmanifest.lua".into(), export_manifest(&manifest_groups));
         Ok(output)
@@ -1093,7 +1092,7 @@ impl WeaponPackProject {
                 let destination = assets.join(name);
                 if let Some(previous) = copied.get(&name.to_ascii_lowercase()) {
                     ensure!(
-                        previous == name && fs::read(&destination)? == fs::read(path)?,
+                        previous == name && crate::same_file_contents(&destination, path)?,
                         "Conflicting asset {name}"
                     );
                 } else {
@@ -1164,6 +1163,37 @@ impl WeaponPackProject {
         fs::rename(staged.path(), destination)?;
         Ok(project)
     }
+}
+
+// Stream the project-owned definitions directly after their container's metadata.
+fn merged_xml(
+    kind: MetaKind,
+    root: &Node,
+    weapons: &[WeaponEntry],
+    components: &[ComponentEntry],
+) -> Result<String> {
+    let (parent, entries): (_, Vec<_>) = match kind {
+        MetaKind::Weapons | MetaKind::WeaponPatch => (
+            root.child("Infos")
+                .and_then(|infos| infos.children.first())
+                .and_then(|group| group.child("Infos")),
+            weapons
+                .iter()
+                .filter(|entry| entry.patch == (kind == MetaKind::WeaponPatch))
+                .map(|entry| &entry.info)
+                .collect(),
+        ),
+        MetaKind::Components => (
+            root.child("Infos"),
+            components.iter().map(|entry| &entry.info).collect(),
+        ),
+        _ => return root.xml(),
+    };
+    ensure!(
+        entries.is_empty() || parent.is_some(),
+        "Missing metadata entry container"
+    );
+    root.xml_with_entries(parent, &entries)
 }
 
 fn data_files(manifest: &str) -> Result<Vec<(MetaKind, String)>> {

@@ -399,7 +399,7 @@ impl Editor {
                     {
                         this.settings_edit = Some((field, field.value(&this.preferences), true));
                     }
-                    window.focus(&this.focus);
+                    window.focus(&this.focus, cx);
                     cx.notify();
                 })),
             )
@@ -596,7 +596,7 @@ impl Editor {
                         this.replace_on_type = false;
                         this.choices_open = false;
                         this.preview = None;
-                        window.focus(&this.focus);
+                        window.focus(&this.focus, cx);
                         cx.stop_propagation();
                         cx.notify();
                     });
@@ -661,7 +661,7 @@ impl Editor {
                                 this.rpm_edit = stat.rpm;
                                 this.replace_on_type = true;
                                 this.choices_open = false;
-                                window.focus(&this.focus);
+                                window.focus(&this.focus, cx);
                                 cx.notify();
                             },
                         )),
@@ -924,7 +924,7 @@ impl Editor {
                         this.texture_reduction.clear();
                     }
                     this.texture_reduction_edit = true;
-                    window.focus(&this.focus);
+                    window.focus(&this.focus, cx);
                     cx.notify();
                 })))
             .child(div().text_size(px(12.)).text_color(rgb(theme_color(MUTED)))
@@ -1356,7 +1356,7 @@ impl Editor {
                             .font_family(MONO)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.draft_edit = true;
-                                window.focus(&this.focus);
+                                window.focus(&this.focus, cx);
                                 cx.notify();
                             })),
                     ),

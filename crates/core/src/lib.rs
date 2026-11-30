@@ -194,7 +194,6 @@ impl WeaponPackProject {
         asset_name(name)?;
         let assets = folder.join("assets");
         fs::create_dir_all(&assets)?;
-        let mut staged = tempfile::NamedTempFile::new_in(&assets)?;
         let destination = assets.join(name);
         let existing = fs::read_dir(&assets)?
             .filter_map(|entry| entry.ok())
@@ -206,15 +205,36 @@ impl WeaponPackProject {
             });
         if let Some(existing) = existing {
             ensure!(
-                existing.file_name() == name && fs::read(existing.path())? == fs::read(source)?,
+                existing.file_name() == name && same_file_contents(&existing.path(), source)?,
                 "Conflicting asset {name}"
             );
         } else {
+            let mut staged = tempfile::NamedTempFile::new_in(&assets)?;
             std::io::copy(&mut fs::File::open(source)?, &mut staged)?;
             staged.persist_noclobber(destination)?;
         }
         self.assets.insert(name.into());
         Ok(name.into())
+    }
+}
+
+fn same_file_contents(first: &Path, second: &Path) -> Result<bool> {
+    let mut first = fs::File::open(first)?;
+    let mut second = fs::File::open(second)?;
+    if first.metadata()?.len() != second.metadata()?.len() {
+        return Ok(false);
+    }
+    let mut left = [0; 32768];
+    let mut right = [0; 32768];
+    loop {
+        let count = first.read(&mut left)?;
+        if count == 0 {
+            return Ok(second.read(&mut right[..1])? == 0);
+        }
+        second.read_exact(&mut right[..count])?;
+        if left[..count] != right[..count] {
+            return Ok(false);
+        }
     }
 }
 
