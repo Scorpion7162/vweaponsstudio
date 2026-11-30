@@ -36,6 +36,7 @@ impl std::ops::DerefMut for ProjectSnapshot {
 
 enum JobResult {
     Opened(PathBuf, WeaponPackProject),
+    ProjectDialogCancelled,
     Updated(ProjectSnapshot, String, bool),
     Added(ProjectSnapshot, usize, bool),
     Saved(
@@ -213,24 +214,53 @@ impl Editor {
             self.save_immediately = true;
             anyhow::bail!("Saving the current project. Try New Project again when it finishes.");
         }
-        let Some(folder) = self
-            .preferences
-            .project_dialog()
-            .set_title("Create project folder")
-            .set_file_name("weapon-project")
-            .save_file()
-        else {
-            return Ok(());
-        };
-        ensure!(!folder.exists(), "Choose a new project folder");
-        let name = folder
-            .file_name()
-            .context("Missing project name")?
-            .to_string_lossy();
-        let mut project = WeaponPackProject::new(name.as_ref());
-        project.author.clone_from(&self.preferences.author);
-        project.save(&folder)?;
-        self.install(folder, project);
+        let preferences = self.preferences.clone();
+        self.project_dialog_job(move || {
+            let Some(folder) = preferences
+                .project_dialog()
+                .set_title("Create project folder")
+                .set_file_name("weapon-project")
+                .save_file()
+            else {
+                return Ok(JobResult::ProjectDialogCancelled);
+            };
+            ensure!(!folder.exists(), "Choose a new project folder");
+            let name = folder
+                .file_name()
+                .context("Missing project name")?
+                .to_string_lossy();
+            let mut project = WeaponPackProject::new(name.as_ref());
+            project.author.clone_from(&preferences.author);
+            project.save(&folder)?;
+            Ok(JobResult::Opened(folder, project))
+        })
+    }
+
+    fn project_dialog_job(
+        &mut self,
+        job: impl FnOnce() -> Result<JobResult> + Send + 'static,
+    ) -> Result<()> {
+        // A Windows modal picker pumps messages. Keep it outside GPUI's borrowed
+        // foreground context so dispatched tasks can update the app safely.
+        #[cfg(windows)]
+        {
+            self.job = Some(Box::new(move || {
+                // COM needs a fresh thread for the picker's single-threaded apartment.
+                std::thread::Builder::new()
+                    .name("project-picker".into())
+                    .spawn(job)?
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("Project picker failed"))?
+            }));
+        }
+        #[cfg(not(windows))]
+        {
+            match job()? {
+                JobResult::Opened(folder, project) => self.install(folder, project),
+                JobResult::ProjectDialogCancelled => {}
+                _ => unreachable!("Unexpected project dialog result"),
+            }
+        }
         Ok(())
     }
 
@@ -367,16 +397,34 @@ impl Editor {
         Ok(())
     }
     fn open(&mut self) -> Result<()> {
-        if let Some(path) = self
-            .preferences
-            .project_dialog()
-            .add_filter("Project JSON", &["json"])
-            .pick_file()
-        {
+        #[cfg(windows)]
+        let preferences = self.preferences.clone();
+        #[cfg(windows)]
+        return self.project_dialog_job(move || {
+            let Some(path) = preferences
+                .project_dialog()
+                .add_filter("Project JSON", &["json"])
+                .pick_file()
+            else {
+                return Ok(JobResult::ProjectDialogCancelled);
+            };
             let folder = path.parent().context("Missing project folder")?.to_owned();
-            self.queue_open(folder);
+            let project = WeaponPackProject::load(&folder)?;
+            Ok(JobResult::Opened(folder, project))
+        });
+        #[cfg(not(windows))]
+        {
+            if let Some(path) = self
+                .preferences
+                .project_dialog()
+                .add_filter("Project JSON", &["json"])
+                .pick_file()
+            {
+                let folder = path.parent().context("Missing project folder")?.to_owned();
+                self.queue_open(folder);
+            }
+            Ok(())
         }
-        Ok(())
     }
 
     fn queue_open(&mut self, folder: PathBuf) {
@@ -1332,6 +1380,7 @@ impl Editor {
                         }
                     }
                     Ok(JobResult::Opened(folder, project)) => editor.install(folder, project),
+                    Ok(JobResult::ProjectDialogCancelled) => {}
                     Ok(JobResult::Added(project, index, backed_up)) => {
                         if backed_up {
                             editor.last_backup = Some(std::time::Instant::now());
