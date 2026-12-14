@@ -486,7 +486,9 @@ impl Editor {
     fn action(label: &'static str, command: Command, cx: &mut Context<Self>) -> Stateful<Div> {
         bare_control(label, "")
             .gap_2()
-            .hover(|style| style.bg(rgb(theme_color(HOVER))))
+            .when(label != "Add Weapon", |button| {
+                button.hover(|style| style.bg(rgb(theme_color(HOVER))))
+            })
             .when_some(action_icon(label), |button, glyph| {
                 button.child(if label == "Add Weapon" {
                     icon(glyph).text_color(rgb(theme_color(CANVAS)))
@@ -716,8 +718,8 @@ impl Editor {
                         ("Export ZIP", (|this: &mut Editor| this.build(true)) as Command),
                         ("Export to FXServer", Self::export_to_fxserver as Command),
                     ].into_iter().map(|(label, export)| {
-                        let button = control(label, label).h(px(36.)).px_3();
-                        (if label == "Export folder" { primary(button) } else { button.bg(rgb(theme_color(INPUT))) })
+                        let button = bare_control(label, label).h(px(36.)).px_3();
+                        (if label == "Export folder" { primary(button) } else { button.bg(rgb(theme_color(INPUT))).hover(|style| style.bg(rgb(theme_color(HOVER)))) })
                             .when(self.busy, |button| button.opacity(0.5))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if !this.busy {

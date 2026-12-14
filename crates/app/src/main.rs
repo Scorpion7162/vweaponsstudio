@@ -34,9 +34,60 @@ impl std::ops::DerefMut for ProjectSnapshot {
     }
 }
 
+#[cfg(windows)]
+fn native_dialog_job(job: impl FnOnce() -> Result<JobResult> + Send + 'static) -> Job {
+    // A fresh thread lets the shell initialize its own single-threaded COM apartment.
+    Box::new(move || {
+        std::thread::Builder::new()
+            .name("native-dialog".into())
+            .spawn(job)?
+            .join()
+            .map_err(|_| anyhow::anyhow!("Native dialog failed"))?
+    })
+}
+
+#[cfg(all(test, windows))]
+mod dialog_tests {
+    use super::{JobResult, native_dialog_job};
+
+    #[test]
+    fn repeated_cancellation_uses_fresh_threads() {
+        let mut previous = std::thread::current().id();
+        for _ in 0..32 {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let job = native_dialog_job(move || {
+                sender.send(std::thread::current().id())?;
+                Ok(JobResult::DialogCancelled)
+            });
+            assert!(receiver.try_recv().is_err());
+            assert!(matches!(job(), Ok(JobResult::DialogCancelled)));
+            let current = receiver.recv().unwrap();
+            assert_ne!(current, std::thread::current().id());
+            assert_ne!(current, previous);
+            previous = current;
+        }
+    }
+
+    #[test]
+    fn dialog_failure_does_not_prevent_retry() {
+        let failed = native_dialog_job(|| anyhow::bail!("picker error"));
+        assert_eq!(failed().err().unwrap().to_string(), "picker error");
+        let panicked = native_dialog_job(|| panic!("simulated dialog panic"));
+        assert_eq!(
+            panicked().err().unwrap().to_string(),
+            "Native dialog failed"
+        );
+        let retry = native_dialog_job(|| Ok(JobResult::DialogCompleted(Box::new(|_| Ok(())))));
+        assert!(matches!(retry(), Ok(JobResult::DialogCompleted(_))));
+    }
+}
+
+type DialogAction = Box<dyn FnOnce(&mut Editor) -> Result<()> + Send>;
+
 enum JobResult {
+    DialogCompleted(DialogAction),
     Opened(PathBuf, WeaponPackProject),
-    ProjectDialogCancelled,
+    DialogCancelled,
     Updated(ProjectSnapshot, String, bool),
     Added(ProjectSnapshot, usize, bool),
     Saved(
@@ -215,14 +266,14 @@ impl Editor {
             anyhow::bail!("Saving the current project. Try New Project again when it finishes.");
         }
         let preferences = self.preferences.clone();
-        self.project_dialog_job(move || {
+        self.dialog_job(move || {
             let Some(folder) = preferences
                 .project_dialog()
                 .set_title("Create project folder")
                 .set_file_name("weapon-project")
                 .save_file()
             else {
-                return Ok(JobResult::ProjectDialogCancelled);
+                return Ok(JobResult::DialogCancelled);
             };
             ensure!(!folder.exists(), "Choose a new project folder");
             let name = folder
@@ -236,28 +287,39 @@ impl Editor {
         })
     }
 
-    fn project_dialog_job(
+    fn pick<T: Send + 'static>(
+        &mut self,
+        show: impl FnOnce() -> Option<T> + Send + 'static,
+        apply: impl FnOnce(&mut Self, T) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        self.dialog_job(move || match show() {
+            Some(value) => Ok(JobResult::DialogCompleted(Box::new(move |editor| {
+                apply(editor, value)
+            }))),
+            None => Ok(JobResult::DialogCancelled),
+        })
+    }
+
+    fn dialog_job(
         &mut self,
         job: impl FnOnce() -> Result<JobResult> + Send + 'static,
     ) -> Result<()> {
+        ensure!(
+            !self.transferring && self.job.is_none(),
+            "Wait for the current project operation"
+        );
         // A Windows modal picker pumps messages. Keep it outside GPUI's borrowed
         // foreground context so dispatched tasks can update the app safely.
         #[cfg(windows)]
         {
-            self.job = Some(Box::new(move || {
-                // COM needs a fresh thread for the picker's single-threaded apartment.
-                std::thread::Builder::new()
-                    .name("project-picker".into())
-                    .spawn(job)?
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("Project picker failed"))?
-            }));
+            self.job = Some(native_dialog_job(job));
         }
         #[cfg(not(windows))]
         {
             match job()? {
                 JobResult::Opened(folder, project) => self.install(folder, project),
-                JobResult::ProjectDialogCancelled => {}
+                JobResult::DialogCompleted(apply) => apply(self)?,
+                JobResult::DialogCancelled => {}
                 _ => unreachable!("Unexpected project dialog result"),
             }
         }
@@ -265,59 +327,68 @@ impl Editor {
     }
 
     fn add_metadata(&mut self) -> Result<()> {
-        let retain = self.backup_retention();
-        let (folder, project) = self.project.as_mut().context("Open a project first")?;
-        let Some(files) = rfd::FileDialog::new()
-            .add_filter("Metadata or templates", &["meta", "json"])
-            .pick_files()
-        else {
-            return Ok(());
-        };
-        let mut updated = project.clone();
-        let folder = folder.clone();
-        self.status = "Updating project…".into();
-        self.job = Some(Box::new(move || {
-            for path in files {
-                if path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-                {
-                    for file in WeaponTemplate::load(&path)?.metadata {
-                        updated.add_metadata(file);
+        ensure!(self.project.is_some(), "Open a project first");
+        self.pick(
+            move || {
+                rfd::FileDialog::new()
+                    .add_filter("Metadata or templates", &["meta", "json"])
+                    .pick_files()
+            },
+            |editor, files| {
+                let retain = editor.backup_retention();
+                let (folder, project) = editor.project.as_mut().context("Open a project first")?;
+                let mut updated = project.clone();
+                let folder = folder.clone();
+                editor.status = "Updating project…".into();
+                editor.job = Some(Box::new(move || {
+                    for path in files {
+                        if path
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                        {
+                            for file in WeaponTemplate::load(&path)?.metadata {
+                                updated.add_metadata(file);
+                            }
+                        } else {
+                            updated
+                                .add_metadata(MetaFile::detect(&std::fs::read_to_string(path)?)?);
+                        }
                     }
-                } else {
-                    updated.add_metadata(MetaFile::detect(&std::fs::read_to_string(path)?)?);
-                }
-            }
-            updated.compile()?;
-            updated.autosave(&folder, retain)?;
-            let message = "Metadata added".into();
-            Ok(JobResult::Updated(updated, message, retain > 0))
-        }));
-        Ok(())
+                    updated.compile()?;
+                    updated.autosave(&folder, retain)?;
+                    let message = "Metadata added".into();
+                    Ok(JobResult::Updated(updated, message, retain > 0))
+                }));
+                Ok(())
+            },
+        )
     }
 
     fn add_assets(&mut self) -> Result<()> {
-        let retain = self.backup_retention();
-        let (folder, project) = self.project.as_mut().context("Open a project first")?;
-        let Some(files) = rfd::FileDialog::new()
-            .add_filter("Streaming assets", &["ydr", "ytd"])
-            .pick_files()
-        else {
-            return Ok(());
-        };
-        let mut updated = project.clone();
-        let folder = folder.clone();
-        self.status = "Updating project…".into();
-        self.job = Some(Box::new(move || {
-            for path in files {
-                updated.add_asset(&folder, &path)?;
-            }
-            updated.autosave(&folder, retain)?;
-            let message = format!("{} streaming assets", updated.assets.len());
-            Ok(JobResult::Updated(updated, message, retain > 0))
-        }));
-        Ok(())
+        ensure!(self.project.is_some(), "Open a project first");
+        self.pick(
+            move || {
+                rfd::FileDialog::new()
+                    .add_filter("Streaming assets", &["ydr", "ytd"])
+                    .pick_files()
+            },
+            |editor, files| {
+                let retain = editor.backup_retention();
+                let (folder, project) = editor.project.as_mut().context("Open a project first")?;
+                let mut updated = project.clone();
+                let folder = folder.clone();
+                editor.status = "Updating project…".into();
+                editor.job = Some(Box::new(move || {
+                    for path in files {
+                        updated.add_asset(&folder, &path)?;
+                    }
+                    updated.autosave(&folder, retain)?;
+                    let message = format!("{} streaming assets", updated.assets.len());
+                    Ok(JobResult::Updated(updated, message, retain > 0))
+                }));
+                Ok(())
+            },
+        )
     }
 
     fn reveal_entry_asset(&mut self) -> Result<()> {
@@ -377,17 +448,25 @@ impl Editor {
         let program = if let Some(program) = self.preferences.codewalker_path() {
             program
         } else {
-            let Some(program) = rfd::FileDialog::new()
-                .set_title("Select CodeWalker.exe")
-                .add_filter("Windows executable", &["exe"])
-                .pick_file()
-            else {
-                return Ok(());
-            };
-            self.preferences.codewalker = Some(program.clone());
-            self.preferences.save()?;
-            program
+            return self.pick(
+                || {
+                    rfd::FileDialog::new()
+                        .set_title("Select CodeWalker.exe")
+                        .add_filter("Windows executable", &["exe"])
+                        .pick_file()
+                },
+                |editor, program| {
+                    editor.preferences.codewalker = Some(program.clone());
+                    editor.preferences.save()?;
+                    editor.launch_codewalker(program)
+                },
+            );
         };
+        self.launch_codewalker(program)
+    }
+
+    #[cfg(windows)]
+    fn launch_codewalker(&mut self, program: PathBuf) -> Result<()> {
         std::process::Command::new(&program)
             .current_dir(program.parent().context("Missing CodeWalker directory")?)
             .arg("explorer")
@@ -400,13 +479,13 @@ impl Editor {
         #[cfg(windows)]
         let preferences = self.preferences.clone();
         #[cfg(windows)]
-        return self.project_dialog_job(move || {
+        return self.dialog_job(move || {
             let Some(path) = preferences
                 .project_dialog()
                 .add_filter("Project JSON", &["json"])
                 .pick_file()
             else {
-                return Ok(JobResult::ProjectDialogCancelled);
+                return Ok(JobResult::DialogCancelled);
             };
             let folder = path.parent().context("Missing project folder")?.to_owned();
             let project = WeaponPackProject::load(&folder)?;
@@ -435,14 +514,17 @@ impl Editor {
         }));
     }
     fn import(&mut self, replacement: bool) -> Result<()> {
-        let dialog = rfd::FileDialog::new();
-        let source = if replacement {
-            dialog.add_filter("Weapon metadata", &["meta"]).pick_file()
-        } else {
-            dialog.pick_folder()
-        };
-        let Some(source) = source else { return Ok(()) };
-        self.import_path(source, replacement)
+        self.pick(
+            move || {
+                let dialog = rfd::FileDialog::new();
+                if replacement {
+                    dialog.add_filter("Weapon metadata", &["meta"]).pick_file()
+                } else {
+                    dialog.pick_folder()
+                }
+            },
+            move |editor, source| editor.import_path(source, replacement),
+        )
     }
 
     fn import_path(&mut self, source: PathBuf, replacement: bool) -> Result<()> {
@@ -468,25 +550,28 @@ impl Editor {
             }));
             return Ok(());
         }
-        let Some(folder) = self
-            .preferences
-            .project_dialog()
-            .set_title("Create project folder")
-            .set_file_name("weapon-project")
-            .save_file()
-        else {
-            return Ok(());
-        };
-        self.status = "Importing resource…".into();
-        self.job = Some(Box::new(move || {
-            let project = if replacement {
-                WeaponPackProject::import_replacement(&source, &folder)?
-            } else {
-                WeaponPackProject::import(&source, &folder)?
-            };
-            Ok(JobResult::Opened(folder, project))
-        }));
-        Ok(())
+        let preferences = self.preferences.clone();
+        self.pick(
+            move || {
+                preferences
+                    .project_dialog()
+                    .set_title("Create project folder")
+                    .set_file_name("weapon-project")
+                    .save_file()
+            },
+            move |editor, folder| {
+                editor.status = "Importing resource…".into();
+                editor.job = Some(Box::new(move || {
+                    let project = if replacement {
+                        WeaponPackProject::import_replacement(&source, &folder)?
+                    } else {
+                        WeaponPackProject::import(&source, &folder)?
+                    };
+                    Ok(JobResult::Opened(folder, project))
+                }));
+                Ok(())
+            },
+        )
     }
 
     fn dropped(&mut self, paths: &ExternalPaths) -> Result<()> {
@@ -566,14 +651,15 @@ impl Editor {
         if zip {
             name.push_str(".zip");
         }
-        let Some(destination) = rfd::FileDialog::new()
-            .set_title("Export to a new destination")
-            .set_file_name(name)
-            .save_file()
-        else {
-            return Ok(());
-        };
-        self.queue_export(destination, zip)
+        self.pick(
+            move || {
+                rfd::FileDialog::new()
+                    .set_title("Export to a new destination")
+                    .set_file_name(name)
+                    .save_file()
+            },
+            move |editor, destination| editor.queue_export(destination, zip),
+        )
     }
 
     fn queue_export(&mut self, destination: PathBuf, zip: bool) -> Result<()> {
@@ -956,23 +1042,27 @@ impl Editor {
             .rsplit_once('.')
             .map(|(_, ext)| ext)
             .context("Unknown asset type")?;
-        let Some(source) = rfd::FileDialog::new()
-            .add_filter("Matching asset type", &[offering])
-            .pick_file()
-        else {
-            return Ok(());
-        };
-        let (folder, project) = self.project.as_ref().context("Open a project first")?;
-        let (folder, project) = (folder.clone(), project.clone());
-        self.job = Some(Box::new(move || {
-            project.replace_asset(&folder, &name, &source)?;
-            Ok(JobResult::Updated(
-                project,
-                format!("Replaced {name}"),
-                false,
-            ))
-        }));
-        Ok(())
+        let offering = offering.to_owned();
+        self.pick(
+            move || {
+                rfd::FileDialog::new()
+                    .add_filter("Matching asset type", &[offering])
+                    .pick_file()
+            },
+            move |editor, source| {
+                let (folder, project) = editor.project.as_ref().context("Open a project first")?;
+                let (folder, project) = (folder.clone(), project.clone());
+                editor.job = Some(Box::new(move || {
+                    project.replace_asset(&folder, &name, &source)?;
+                    Ok(JobResult::Updated(
+                        project,
+                        format!("Replaced {name}"),
+                        false,
+                    ))
+                }));
+                Ok(())
+            },
+        )
     }
 
     fn duplicate_selected_weapon(&mut self) -> Result<()> {
@@ -1004,26 +1094,37 @@ impl Editor {
             .context("Select a weapon first")?
             .info
             .field("Name");
-        let confirm = rfd::MessageDialog::new()
+        let name = name.to_owned();
+        let selected = self.selected;
+        self.pick(
+            move || {
+                let confirm = rfd::MessageDialog::new()
             .set_title("Delete weapon")
             .set_description(format!(
                 "Remove {name} from this project? Its model and texture files stay in the project."
             ))
             .set_buttons(rfd::MessageButtons::YesNo)
             .show();
-        if confirm != rfd::MessageDialogResult::Yes {
-            return Ok(());
-        }
-        project.remove_weapon(self.selected)?;
-        self.selected = self.selected.min(project.weapons.len().saturating_sub(1));
-        self.selected_entries.clear();
-        self.dirty_entries.clear();
-        self.edit = None;
-        self.preview = None;
-        self.render_cache.clear();
-        self.save_pending = true;
-        self.status = "Saving changes…".into();
-        Ok(())
+                (confirm == rfd::MessageDialogResult::Yes).then_some(())
+            },
+            move |editor, ()| {
+                ensure!(
+                    !editor.components && editor.selected == selected,
+                    "Selection changed. Delete cancelled."
+                );
+                let (_, project) = editor.project.as_mut().context("Open a project first")?;
+                project.remove_weapon(editor.selected)?;
+                editor.selected = editor.selected.min(project.weapons.len().saturating_sub(1));
+                editor.selected_entries.clear();
+                editor.dirty_entries.clear();
+                editor.edit = None;
+                editor.preview = None;
+                editor.render_cache.clear();
+                editor.save_pending = true;
+                editor.status = "Saving changes…".into();
+                Ok(())
+            },
+        )
     }
     fn commit_inventory_edit(&mut self) -> Result<()> {
         let Some((id, weight, text, _)) = &self.inventory_edit else {
@@ -1380,7 +1481,12 @@ impl Editor {
                         }
                     }
                     Ok(JobResult::Opened(folder, project)) => editor.install(folder, project),
-                    Ok(JobResult::ProjectDialogCancelled) => {}
+                    Ok(JobResult::DialogCompleted(apply)) => {
+                        if let Err(error) = apply(editor) {
+                            editor.status = format!("{error:#}");
+                        }
+                    }
+                    Ok(JobResult::DialogCancelled) => {}
                     Ok(JobResult::Added(project, index, backed_up)) => {
                         if backed_up {
                             editor.last_backup = Some(std::time::Instant::now());

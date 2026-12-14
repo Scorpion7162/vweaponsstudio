@@ -442,24 +442,28 @@ impl Editor {
             })
             .child(button(label, "folder", "Browse…").on_click(cx.listener(
                 move |this, _, _, cx| {
-                    let dialog = rfd::FileDialog::new().set_title(label);
-                    let path = if slot == 0 {
-                        dialog
-                            .add_filter("Windows executable", &["exe"])
-                            .pick_file()
-                    } else {
-                        dialog.pick_folder()
-                    };
-                    if let Some(path) = path {
-                        let mut next = this.preferences.clone();
-                        match slot {
-                            0 => next.codewalker = Some(path),
-                            1 => next.fxserver = Some(path),
-                            _ => next.projects = Some(path),
-                        }
-                        let result = this.apply_preferences(next);
-                        this.report(result, cx);
-                    }
+                    let result = this.pick(
+                        move || {
+                            let dialog = rfd::FileDialog::new().set_title(label);
+                            if slot == 0 {
+                                dialog
+                                    .add_filter("Windows executable", &["exe"])
+                                    .pick_file()
+                            } else {
+                                dialog.pick_folder()
+                            }
+                        },
+                        move |this, path| {
+                            let mut next = this.preferences.clone();
+                            match slot {
+                                0 => next.codewalker = Some(path),
+                                1 => next.fxserver = Some(path),
+                                _ => next.projects = Some(path),
+                            }
+                            this.apply_preferences(next)
+                        },
+                    );
+                    this.report(result, cx);
                 },
             )))
     }
@@ -1376,10 +1380,10 @@ impl Editor {
                     .child(
                         button("draft-files", "folder", "Browse files…").on_click(cx.listener(
                             |this, _, _, cx| {
-                                let result = rfd::FileDialog::new()
+                                let result = this.pick(|| rfd::FileDialog::new()
                                     .add_filter("Streaming assets", &["ydr", "ytd"])
                                     .pick_files()
-                                    .map_or(Ok(()), |files| this.add_draft_files(files));
+                                    , Editor::add_draft_files);
                                 this.report(result, cx);
                             },
                         )),
