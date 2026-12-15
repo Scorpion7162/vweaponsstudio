@@ -233,6 +233,13 @@ pub(super) fn drive(handle: gpui::AnyWindowHandle, cx: &mut Context<Editor>) {
     cx.spawn(async move |this, cx| {
         let root = std::env::current_dir().unwrap();
         let mut stage = 0;
+        // Optional idle windows for comparing settled memory and handle counts.
+        let settle = std::env::var("VWS_DIALOG_SETTLE_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0)
+            .min(15_000);
+        let mut last_pause = 0;
         let mut screenshot_started = false;
         use super::visual::Panel::*;
         let mut panels = [Some(Appearance), Some(Meshes), Some(Performance), None].into_iter();
@@ -243,6 +250,17 @@ pub(super) fn drive(handle: gpui::AnyWindowHandle, cx: &mut Context<Editor>) {
             cx.background_executor()
                 .timer(Duration::from_millis(150))
                 .await;
+            if settle > 0
+                && stage != last_pause
+                && (stage == 37 || stage == 31 + 6 * dialog_cycles())
+                && this.update(cx, |e, _| !e.busy).unwrap()
+            {
+                last_pause = stage;
+                eprintln!("Settling after {} dialog cycles", (stage - 31) / 6);
+                cx.background_executor()
+                    .timer(Duration::from_millis(settle))
+                    .await;
+            }
             if input_stage < 15 {
                 if !this
                     .update(cx, |e, _| !e.busy && e.project.is_some())

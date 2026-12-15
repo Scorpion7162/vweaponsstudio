@@ -41,52 +41,9 @@ impl std::ops::DerefMut for ProjectSnapshot {
 }
 
 #[cfg(windows)]
-fn native_dialog_job(job: impl FnOnce() -> Result<JobResult> + Send + 'static) -> Job {
-    // A fresh thread lets the shell initialize its own single-threaded COM apartment.
-    Box::new(move || {
-        std::thread::Builder::new()
-            .name("native-dialog".into())
-            .spawn(job)?
-            .join()
-            .map_err(|_| anyhow::anyhow!("Native dialog failed"))?
-    })
-}
-
-#[cfg(all(test, windows))]
-mod dialog_tests {
-    use super::{JobResult, native_dialog_job};
-
-    #[test]
-    fn repeated_cancellation_uses_fresh_threads() {
-        let mut previous = std::thread::current().id();
-        for _ in 0..32 {
-            let (sender, receiver) = std::sync::mpsc::channel();
-            let job = native_dialog_job(move || {
-                sender.send(std::thread::current().id())?;
-                Ok(JobResult::DialogCancelled)
-            });
-            assert!(receiver.try_recv().is_err());
-            assert!(matches!(job(), Ok(JobResult::DialogCancelled)));
-            let current = receiver.recv().unwrap();
-            assert_ne!(current, std::thread::current().id());
-            assert_ne!(current, previous);
-            previous = current;
-        }
-    }
-
-    #[test]
-    fn dialog_failure_does_not_prevent_retry() {
-        let failed = native_dialog_job(|| anyhow::bail!("picker error"));
-        assert_eq!(failed().err().unwrap().to_string(), "picker error");
-        let panicked = native_dialog_job(|| panic!("simulated dialog panic"));
-        assert_eq!(
-            panicked().err().unwrap().to_string(),
-            "Native dialog failed"
-        );
-        let retry = native_dialog_job(|| Ok(JobResult::DialogCompleted(Box::new(|_| Ok(())))));
-        assert!(matches!(retry(), Ok(JobResult::DialogCompleted(_))));
-    }
-}
+mod dialogs;
+#[cfg(windows)]
+use dialogs::DialogWorker;
 
 type DialogAction = Box<dyn FnOnce(&mut Editor) -> Result<()> + Send>;
 
@@ -163,6 +120,8 @@ struct SelectionState {
 }
 
 struct Editor {
+    #[cfg(windows)]
+    picker: DialogWorker,
     selection: SelectionState,
     dialogs: DialogState,
     textures: TextureState,
@@ -348,7 +307,7 @@ impl Editor {
         // foreground context so dispatched tasks can update the app safely.
         #[cfg(windows)]
         {
-            self.job = Some(native_dialog_job(job));
+            self.job = Some(self.picker.job(job));
         }
         #[cfg(not(windows))]
         {
@@ -1848,6 +1807,8 @@ fn launch(startup: Option<PathBuf>) -> Result<()> {
                             batch_options_open: false,
                             texture_entries: Vec::new(),
                         },
+                        #[cfg(windows)]
+                        picker: Default::default(),
                         mcp_server: None,
                         weapon_draft: None,
                         preview_generation: 0,
