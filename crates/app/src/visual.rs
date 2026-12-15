@@ -299,10 +299,14 @@ impl Editor {
         opts.transient = true;
         self.pick(
             || {
-                rfd::FileDialog::new()
+                let dialog = rfd::FileDialog::new()
                     .add_filter("PNG", &["png"])
-                    .set_file_name("preview.png")
-                    .save_file()
+                    .set_file_name("preview.png");
+                // Keep the real Save dialog, but isolate the smoke test from the
+                // runner's remembered shell folder and extension preferences.
+                #[cfg(all(test, windows))]
+                let dialog = dialog.set_directory(std::env::current_dir().ok()?);
+                dialog.save_file()
             },
             move |editor, dest| {
                 editor.job = Some(Box::new(move || {
@@ -313,7 +317,8 @@ impl Editor {
                     let size = (frame.width, frame.height);
                     save_png(&dest, frame)?;
                     Ok(JobResult::DialogCompleted(Box::new(move |editor| {
-                        editor.status = format!("Saved {} × {} PNG", size.0, size.1);
+                        editor.status =
+                            format!("Saved {} × {} PNG · {}", size.0, size.1, dest.display());
                         Ok(())
                     })))
                 }));

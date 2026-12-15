@@ -79,8 +79,9 @@ fn editor_smoke() -> Result<()> {
                 continue;
             }
             if step == 22 {
-                std::thread::sleep(Duration::from_millis(300));
-                if !choose(dialog, &root.join("preview.png")) {
+                // Accept the default filename in the isolated folder. Replacing
+                // its text while the shell initializes can select another path.
+                if !accept_save(dialog) {
                     continue;
                 }
             } else if step < 31 {
@@ -130,6 +131,17 @@ fn dialog_cycles() -> usize {
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(1)
         .clamp(1, 30)
+}
+
+fn accept_save(dialog: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::Foundation::WPARAM;
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    use windows::Win32::UI::WindowsAndMessaging::{GetDlgItem, PostMessageW, WM_COMMAND};
+    // SAFETY: the smoke child owns this dialog. IDOK carries no pointers.
+    unsafe {
+        GetDlgItem(Some(dialog), 1).is_ok_and(|button| IsWindowEnabled(button).as_bool())
+            && PostMessageW(Some(dialog), WM_COMMAND, WPARAM(1), Default::default()).is_ok()
+    }
 }
 
 fn choose(dialog: windows::Win32::Foundation::HWND, path: &Path) -> bool {
@@ -692,7 +704,9 @@ fn step(e: &mut Editor, root: &Path, i: usize) -> Result<()> {
                     && !model.dirty
                     && (model.options.yaw - 0.59).abs() < 0.001
             );
-            let size = image::image_dimensions(root.join("preview.png"))?;
+            let expected = root.join("preview.png");
+            let size = image::image_dimensions(&expected)
+                .with_context(|| format!("Reading {}", expected.display()))?;
             ensure!(
                 size == if model.report.device.starts_with("CPU") {
                     (384, 384)
