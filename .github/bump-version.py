@@ -1,6 +1,7 @@
 """Increment the workspace patch version and synchronize its lockfile entries."""
 
 import re
+import tomllib
 from pathlib import Path
 
 manifest = Path("Cargo.toml")
@@ -15,7 +16,12 @@ if match is None:
 major, minor, patch = match.group(2, 3, 4)
 old_version = f"{major}.{minor}.{patch}"
 version = f"{major}.{minor}.{int(patch) + 1}"
-for package in ("vweapons-app", "vweapons-core"):
+for member in tomllib.loads(config)["workspace"]["members"]:
+    manifest_path = Path(member) / "Cargo.toml"
+    package_info = tomllib.loads(manifest_path.read_text(encoding="utf-8"))["package"]
+    if package_info["version"] != {"workspace": True}:
+        continue
+    package = package_info["name"]
     old_entry = f'[[package]]\nname = "{package}"\nversion = "{old_version}"'
     if lock.count(old_entry) != 1:
         raise SystemExit(f"Expected one {package} lockfile entry at {old_version}")
