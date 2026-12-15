@@ -1,0 +1,1163 @@
+use super::*;
+impl Editor {
+    pub(crate) fn navigate_sidebar(&mut self, key: &str) {
+        let Some((_, project)) = &self.project else {
+            return;
+        };
+        let rows = self.sidebar_rows(project, &self.files);
+        let mut entries = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(row, item)| match item {
+                SidebarRow::Entry(index, false, ..) => Some((row, *index)),
+                _ => None,
+            });
+        let current = entries
+            .clone()
+            .find(|(_, id)| !self.selection.components && *id == self.selection.selected);
+        let next = match (key, current) {
+            ("up", Some((r, _))) => entries.rev().find(|(row, _)| *row < r),
+            ("down", Some((r, _))) => entries.find(|(row, _)| *row > r),
+            ("up", None) => entries.next_back(),
+            _ => entries.next(),
+        };
+        if let Some((row, index)) = next {
+            self.selection.selected_entries.clear();
+            self.selection.selected_entries.insert((false, index));
+            self.select_entry(false, index);
+            self.selection
+                .weapon_scroll
+                .scroll_to_item(row, ScrollStrategy::Center);
+        }
+    }
+
+    pub(super) fn sidebar_rows(
+        &self,
+        project: &WeaponPackProject,
+        files: &std::collections::BTreeMap<String, String>,
+    ) -> std::sync::Arc<Vec<SidebarRow>> {
+        let key = SidebarKey {
+            query: self.selection.weapon_filter.trim().to_ascii_lowercase(),
+            advanced: self.advanced,
+            collapsed: self.selection.collapsed_weapons,
+            branches: self.selection.collapsed_weapon_nodes.clone(),
+        };
+        if let Some((cached, rows)) = self.render_cache.sidebar.borrow().as_ref()
+            && *cached == key
+        {
+            return rows.clone();
+        }
+        let mut items = Vec::new();
+        let query = key.query.as_str();
+        let mut matching_weapons = 0;
+        for (patch, heading) in [(false, "ADD-ON WEAPONS"), (true, "BASE OVERRIDES")] {
+            let weapons: Vec<_> = project
+                .weapons
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| {
+                    entry.patch == patch
+                        && (query.is_empty()
+                            || node_matches(&entry.info, query)
+                            || entry
+                                .assets
+                                .iter()
+                                .any(|n| n.to_ascii_lowercase().contains(query)))
+                })
+                .collect();
+            matching_weapons += weapons.len();
+            items.push(SidebarRow::WeaponGroup(patch, heading));
+            if self.selection.collapsed_weapons[usize::from(patch)] && query.is_empty() {
+                continue;
+            }
+            let mut by_folder = std::collections::BTreeMap::<_, Vec<_>>::new();
+            let mut by_class = std::collections::BTreeMap::<_, Vec<_>>::new();
+            for (index, entry) in weapons {
+                let folder = entry.sidebar_folder.filter(|&id| {
+                    project
+                        .weapon_folders
+                        .get(id)
+                        .is_some_and(|folder| folder.patch == patch)
+                });
+                if let Some(folder) = folder {
+                    by_folder.entry(folder).or_default().push((index, entry));
+                } else {
+                    by_class
+                        .entry(sidebar_class(entry))
+                        .or_default()
+                        .push((index, entry));
+                }
+            }
+            let mut folders_by_class = std::collections::BTreeMap::<_, Vec<_>>::new();
+            for (id, folder) in project.weapon_folders.iter().enumerate() {
+                if folder.patch == patch && (query.is_empty() || by_folder.contains_key(&id)) {
+                    folders_by_class
+                        .entry(folder.class)
+                        .or_default()
+                        .push((id, folder));
+                }
+            }
+            for class in std::iter::once(None).chain(Archetype::ALL.into_iter().map(Some)) {
+                let folders = folders_by_class.remove(&class).unwrap_or_default();
+                let unfiled = class
+                    .and_then(|class| by_class.remove(&class))
+                    .unwrap_or_default();
+                if let Some(class) = class {
+                    if unfiled.is_empty() && folders.is_empty() {
+                        continue;
+                    }
+                    let branch = WeaponBranch::Class(patch, class);
+                    items.push(SidebarRow::Branch(branch, class.label().into(), 16.));
+                    if query.is_empty() && self.selection.collapsed_weapon_nodes.contains(&branch) {
+                        continue;
+                    }
+                }
+                for (id, folder) in folders {
+                    let branch = WeaponBranch::Folder(id);
+                    let indent = if class.is_some() { 28. } else { 16. };
+                    items.push(SidebarRow::Branch(branch, folder.name.clone(), indent));
+                    if query.is_empty() && self.selection.collapsed_weapon_nodes.contains(&branch) {
+                        continue;
+                    }
+                    items.extend(by_folder.remove(&id).into_iter().flatten().map(
+                        |(index, entry)| {
+                            SidebarRow::Entry(
+                                index,
+                                false,
+                                entry.info.field("Name").into(),
+                                indent + 12.,
+                            )
+                        },
+                    ));
+                }
+                items.extend(unfiled.into_iter().map(|(index, entry)| {
+                    SidebarRow::Entry(index, false, entry.info.field("Name").into(), 28.)
+                }));
+            }
+        }
+        if !query.is_empty() && matching_weapons == 0 {
+            items.push(SidebarRow::Header("NO MATCHING WEAPONS"));
+        }
+        if !project.components.is_empty() {
+            items.push(SidebarRow::Header("COMPONENTS"));
+            let by_name: std::collections::HashMap<_, Vec<_>> = {
+                let mut names = std::collections::HashMap::<_, Vec<_>>::new();
+                for (index, entry) in project.components.iter().enumerate() {
+                    names
+                        .entry(entry.info.field("Name").to_ascii_uppercase())
+                        .or_default()
+                        .push(index);
+                }
+                names
+            };
+            let mut grouped = std::collections::BTreeMap::<_, Vec<_>>::new();
+            let mut linked = std::collections::BTreeSet::new();
+            for (index, weapon) in project.weapons.iter().enumerate() {
+                let mut components = std::collections::BTreeSet::new();
+                if let Some(points) = weapon.info.child("AttachPoints") {
+                    for point in &points.children {
+                        if let Some(entries) = point.child("Components") {
+                            for entry in &entries.children {
+                                let name = entry.field("Name");
+                                if !name.is_empty()
+                                    && let Some(indices) = by_name.get(&name.to_ascii_uppercase())
+                                {
+                                    components.extend(indices.iter().copied());
+                                }
+                            }
+                        }
+                    }
+                }
+                linked.extend(components.iter().copied());
+                if !components.is_empty()
+                    && (query.is_empty()
+                        || node_matches(&weapon.info, query)
+                        || components
+                            .iter()
+                            .any(|&id| node_matches(&project.components[id].info, query)))
+                {
+                    grouped
+                        .entry(sidebar_class(weapon))
+                        .or_default()
+                        .push((index, components));
+                }
+            }
+            for (class, weapons) in grouped {
+                let branch = WeaponBranch::ComponentClass(class);
+                items.push(SidebarRow::Branch(branch, class.label().into(), 10.));
+                if query.is_empty() && self.selection.collapsed_weapon_nodes.contains(&branch) {
+                    continue;
+                }
+                for (index, components) in weapons {
+                    let branch = WeaponBranch::ComponentWeapon(index);
+                    items.push(SidebarRow::Branch(
+                        branch,
+                        project.weapons[index].info.field("Name").into(),
+                        20.,
+                    ));
+                    if query.is_empty() && self.selection.collapsed_weapon_nodes.contains(&branch) {
+                        continue;
+                    }
+                    items.extend(components.into_iter().map(|id| {
+                        SidebarRow::Entry(
+                            id,
+                            true,
+                            project.components[id].info.field("Name").into(),
+                            30.,
+                        )
+                    }));
+                }
+            }
+            let unlinked: Vec<_> = project
+                .components
+                .iter()
+                .enumerate()
+                .filter(|(id, entry)| {
+                    !linked.contains(id)
+                        && (query.is_empty()
+                            || node_matches(&entry.info, query)
+                            || entry
+                                .assets
+                                .iter()
+                                .any(|n| n.to_ascii_lowercase().contains(query)))
+                })
+                .collect();
+            if !unlinked.is_empty() {
+                let branch = WeaponBranch::UnlinkedComponents;
+                items.push(SidebarRow::Branch(
+                    branch,
+                    "Unlinked components".into(),
+                    10.,
+                ));
+                if !query.is_empty() || !self.selection.collapsed_weapon_nodes.contains(&branch) {
+                    items.extend(unlinked.into_iter().map(|(id, entry)| {
+                        SidebarRow::Entry(id, true, entry.info.field("Name").into(), 20.)
+                    }));
+                }
+            }
+        }
+        if self.advanced || !query.is_empty() {
+            items.push(SidebarRow::Header("RESOURCE FILES"));
+            items.extend(
+                files
+                    .iter()
+                    .filter(|(k, v)| {
+                        query.is_empty()
+                            || k.to_ascii_lowercase().contains(query)
+                            || v.to_ascii_lowercase().contains(query)
+                    })
+                    .map(|(k, _)| SidebarRow::File(k.clone())),
+            );
+            if !project.assets.is_empty() {
+                items.push(SidebarRow::Header("STREAM"));
+                items.extend(
+                    project
+                        .assets
+                        .iter()
+                        .filter(|n| query.is_empty() || n.to_ascii_lowercase().contains(query))
+                        .cloned()
+                        .map(SidebarRow::Asset),
+                );
+            }
+        }
+        let rows = std::sync::Arc::new(items);
+        self.render_cache.sidebar.replace(Some((key, rows.clone())));
+        rows
+    }
+
+    pub(super) fn sidebar(
+        &self,
+        project: &WeaponPackProject,
+        files: &std::collections::BTreeMap<String, String>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let items = self.sidebar_rows(project, files);
+        let row_count = items.len();
+        let rows = uniform_list(
+            "tree",
+            items.len(),
+            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                range
+                    .map(|index| {
+                        let row = match &items[index] {
+                            SidebarRow::Header(label) => {
+                                div().px_2().child(heading(label)).into_any_element()
+                            }
+                            SidebarRow::WeaponGroup(patch, title) => {
+                                let slot = usize::from(*patch);
+                                let collapsed = this.selection.collapsed_weapons[slot]
+                                    && this.selection.weapon_filter.trim().is_empty();
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .w_full()
+                                    .child(
+                                        control(
+                                            ("weapon-group", slot),
+                                            format!(
+                                                "{} {title}",
+                                                if collapsed { "▸" } else { "▾" }
+                                            ),
+                                        )
+                                        .text_size(px(11.))
+                                        .text_color(rgb(theme_color(MUTED)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.selection.collapsed_weapons[slot] =
+                                                !this.selection.collapsed_weapons[slot];
+                                            cx.notify();
+                                        }))
+                                        .on_mouse_up(
+                                            MouseButton::Right,
+                                            cx.listener(
+                                                move |this, event: &MouseUpEvent, window, cx| {
+                                                    this.begin_sidebar_folder(
+                                                        slot != 0,
+                                                        None,
+                                                        event.position,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                },
+                                            ),
+                                        )
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden(),
+                                    )
+                                    .child(
+                                        bare_control(("add-folder", slot), "+ Folder")
+                                            .text_size(px(11.))
+                                            .hover(|b| b.bg(rgb(theme_color(HOVER))))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.begin_sidebar_folder(
+                                                    slot != 0,
+                                                    None,
+                                                    window.mouse_position(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .into_any_element()
+                            }
+                            SidebarRow::Branch(branch, title, indent) => {
+                                let branch = *branch;
+                                let collapsed =
+                                    this.selection.collapsed_weapon_nodes.contains(&branch)
+                                        && this.selection.weapon_filter.trim().is_empty();
+                                bare_control(("weapon-branch", index), "")
+                                    .w_full()
+                                    .h(px(28.))
+                                    .pl(px(*indent))
+                                    .gap_1()
+                                    .child(if collapsed { "▸" } else { "▾" })
+                                    .child(icon(match branch {
+                                        WeaponBranch::Class(_, class)
+                                        | WeaponBranch::ComponentClass(class) => {
+                                            archetype_icon(class)
+                                        }
+                                        WeaponBranch::ComponentWeapon(_) => "weapon",
+                                        WeaponBranch::UnlinkedComponents => "mesh",
+                                        WeaponBranch::Folder(_) => "folder",
+                                    }))
+                                    .child(div().truncate().child(title.clone()))
+                                    .hover(|row| row.bg(rgb(theme_color(HOVER))))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.selection.collapsed_weapon_nodes.remove(&branch) {
+                                            this.selection.collapsed_weapon_nodes.insert(branch);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .when(matches!(branch, WeaponBranch::Class(..)), |row| {
+                                        row.on_mouse_up(
+                                            MouseButton::Right,
+                                            cx.listener(
+                                                move |this, event: &MouseUpEvent, window, cx| {
+                                                    if let WeaponBranch::Class(patch, class) =
+                                                        branch
+                                                    {
+                                                        this.begin_sidebar_folder(
+                                                            patch,
+                                                            Some(class),
+                                                            event.position,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }
+                                                },
+                                            ),
+                                        )
+                                    })
+                                    .when(matches!(branch, WeaponBranch::Folder(_)), |row| {
+                                        row.drag_over::<WeaponDrag>(|row, _, _, _| {
+                                            row.bg(rgb(theme_color(INPUT)))
+                                                .text_color(rgb(theme_color(ACCENT)))
+                                        })
+                                        .on_drop(
+                                            cx.listener(move |this, drag: &WeaponDrag, _, cx| {
+                                                if let WeaponBranch::Folder(folder) = branch {
+                                                    let result = this.organise_weapon_from(
+                                                        drag.index,
+                                                        None,
+                                                        Some(folder),
+                                                    );
+                                                    this.report(result, cx);
+                                                }
+                                            }),
+                                        )
+                                    })
+                                    .into_any_element()
+                            }
+                            SidebarRow::Entry(index, components, name, indent) => this
+                                .entry_row(*index, *components, name, cx)
+                                .pl(px(*indent))
+                                .into_any_element(),
+                            SidebarRow::File(name) => {
+                                let file = name.clone();
+                                bare_control(("file", index), "")
+                                    .gap_2()
+                                    .child(icon("file"))
+                                    .child(name.clone())
+                                    .hover(|row| row.bg(rgb(theme_color(HOVER))))
+                                    .font_family(MONO)
+                                    .text_size(px(11.))
+                                    .when(
+                                        this.dialogs.drawer.as_ref()
+                                            == Some(&Drawer::File(name.clone())),
+                                        |row| row.bg(rgb(theme_color(HOVER))),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.show(Drawer::File(file.clone()));
+                                        cx.notify();
+                                    }))
+                                    .into_any_element()
+                            }
+                            SidebarRow::Asset(name) => div()
+                                .px_2()
+                                .truncate()
+                                .font_family(MONO)
+                                .text_size(px(11.))
+                                .text_color(rgb(theme_color(MUTED)))
+                                .child(div().flex().gap_2().child(icon("mesh")).child(name.clone()))
+                                .into_any_element(),
+                        };
+                        div()
+                            .w_full()
+                            .h(px(34.))
+                            .px_1()
+                            .flex()
+                            .flex_col()
+                            .justify_center()
+                            .child(row)
+                    })
+                    .collect()
+            }),
+        )
+        .track_scroll(&self.selection.weapon_scroll)
+        .flex_1()
+        .min_h_0();
+        let mut asset_tools = div().flex().flex_wrap().gap_1();
+        let models = project
+            .assets
+            .iter()
+            .filter(|name| name.to_ascii_lowercase().ends_with(".ydr"))
+            .count();
+        let textures = project.assets.len() - models;
+        if !project.assets.is_empty() {
+            asset_tools =
+                asset_tools.child(Self::action("↗ Asset folder", Self::open_asset_folder, cx));
+        }
+        div()
+            .w(px(self.panes.width[0]))
+            .flex_shrink_0()
+            .bg(rgb(theme_color(SIDEBAR)))
+            .border_r_1()
+            .border_color(rgb(theme_color(LINE)))
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(rgb(theme_color(LINE)))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .child(heading("PROJECT"))
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(theme_color(MUTED)))
+                                    .child(format!("{models} .ydr / {textures} .ytd")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(project.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .mt_2()
+                            .flex()
+                            .gap_1()
+                            .flex_wrap()
+                            .when(self.weapon_draft.is_none(), |d| {
+                                d.child(
+                                    Self::action("Add Weapon", Self::start_weapon_draft, cx)
+                                        .w_full()
+                                        .justify_center(),
+                                )
+                            })
+                            .when(self.weapon_draft.is_some(), |d| {
+                                d.child(
+                                    div()
+                                        .w_full()
+                                        .py_2()
+                                        .text_color(rgb(theme_color(ACCENT)))
+                                        .child("Draft in progress"),
+                                )
+                            })
+                            .child(Self::action("＋ Metadata", Self::add_metadata, cx))
+                            .child(Self::action("＋ Assets", Self::add_assets, cx)),
+                    ),
+            )
+            .when(!project.assets.is_empty(), |sidebar| {
+                sidebar.child(
+                    asset_tools
+                        .px_3()
+                        .border_b_1()
+                        .border_color(rgb(theme_color(LINE))),
+                )
+            })
+            .child(
+                div().px_3().py_2().child(
+                    div()
+                        .id("weapon-filter")
+                        .px_2()
+                        .h(px(32.))
+                        .flex()
+                        .items_center()
+                        .border_1()
+                        .border_color(rgb(theme_color(LINE)))
+                        .gap_2()
+                        .child(icon("search"))
+                        .child(self.text_input(
+                            "search-text",
+                            Target::Filter,
+                            self.selection.weapon_filter.clone(),
+                            "Search project…",
+                            cx,
+                        ))
+                        .when(self.selection.weapon_filter.is_empty(), |field| {
+                            field.child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(theme_color(MUTED)))
+                                    .child(format!("{SHORTCUT_KEY}+F")),
+                            )
+                        })
+                        .when(!self.selection.weapon_filter.is_empty(), |field| {
+                            field.child(control("clear-filter", "×").on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.selection.weapon_filter.clear();
+                                    this.selection
+                                        .weapon_scroll
+                                        .scroll_to_item(0, ScrollStrategy::Top);
+                                    this.search_input(window, cx);
+                                    cx.notify();
+                                },
+                            )))
+                        }),
+                ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .pb_2()
+                    .child(rows)
+                    .child(sidebar_scrollbar(
+                        row_count,
+                        self.selection.weapon_scroll.clone(),
+                    )),
+            )
+    }
+
+    pub(super) fn copy_entry_values(&mut self, hashes: bool, cx: &mut Context<Self>) {
+        let Some((_, project)) = &self.project else {
+            return;
+        };
+        let mut selected = self.selection.selected_entries.clone();
+        if selected.is_empty() {
+            selected.insert((self.selection.components, self.selection.selected));
+        }
+        let values: Vec<_> = selected
+            .into_iter()
+            .filter_map(|(component, index)| {
+                let node = if component {
+                    &project.components.get(index)?.info
+                } else {
+                    &project.weapons.get(index)?.info
+                };
+                let name = node.field("Name");
+                Some(if hashes {
+                    format!("0x{:08X}", vweapons_core::hash_name(name))
+                } else {
+                    name.to_owned()
+                })
+            })
+            .collect();
+        if !values.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(values.join("\n")));
+            self.status = format!(
+                "Copied {} {}",
+                values.len(),
+                if hashes { "game hashes" } else { "game IDs" }
+            );
+        }
+        self.dialogs.entry_menu = None;
+        cx.notify();
+    }
+
+    pub(super) fn begin_sidebar_folder(
+        &mut self,
+        patch: bool,
+        class: Option<Archetype>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dialogs.menu = None;
+        self.dialogs.entry_menu = Some(position);
+        self.dialogs.organise_menu = Some(OrganiseMenu::NewFolder {
+            patch,
+            class,
+            name: String::new(),
+        });
+        self.begin_input(Target::Folder, String::new());
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    pub(super) fn create_sidebar_folder(&mut self) -> Result<()> {
+        ensure!(
+            !self.busy && !self.transferring,
+            "Wait for the current project operation"
+        );
+        let Some(OrganiseMenu::NewFolder {
+            patch, class, name, ..
+        }) = &self.dialogs.organise_menu
+        else {
+            return Ok(());
+        };
+        let name = name.trim();
+        ensure!(
+            !name.is_empty() && name.chars().count() <= 60,
+            "Enter a folder name of 1 to 60 characters"
+        );
+        let (_, project) = self.project.as_mut().context("Open a project first")?;
+        ensure!(
+            !project
+                .weapon_folders
+                .iter()
+                .any(|folder| folder.patch == *patch
+                    && folder.class == *class
+                    && folder.name.eq_ignore_ascii_case(name)),
+            "A folder with that name already exists here"
+        );
+        project.weapon_folders.push(vweapons_core::WeaponFolder {
+            name: name.into(),
+            patch: *patch,
+            class: *class,
+        });
+        self.selection.collapsed_weapons[usize::from(*patch)] = false;
+        if let Some(class) = class {
+            self.selection
+                .collapsed_weapon_nodes
+                .remove(&WeaponBranch::Class(*patch, *class));
+        }
+        self.dialogs.entry_menu = None;
+        self.dialogs.organise_menu = None;
+        self.render_cache.clear();
+        self.save()
+    }
+
+    pub(super) fn organise_weapon(
+        &mut self,
+        change_class: Option<Option<Archetype>>,
+        folder: Option<usize>,
+    ) -> Result<()> {
+        self.organise_weapon_from(self.selection.selected, change_class, folder)
+    }
+
+    pub(super) fn organise_weapon_from(
+        &mut self,
+        source: usize,
+        change_class: Option<Option<Archetype>>,
+        folder: Option<usize>,
+    ) -> Result<()> {
+        ensure!(
+            !self.busy && !self.transferring,
+            "Wait for the current project operation"
+        );
+        let (_, project) = self.project.as_mut().context("Open a project first")?;
+        let patch = project
+            .weapons
+            .get(source)
+            .context("Select a weapon first")?
+            .patch;
+        if let Some(folder) = folder {
+            let target = project
+                .weapon_folders
+                .get(folder)
+                .context("Folder no longer exists")?;
+            ensure!(
+                target.patch == patch,
+                "Drop weapons into a folder in the same top-level group"
+            );
+        }
+        let move_selection = self.selection.selected_entries.contains(&(false, source));
+        let project: &mut WeaponPackProject = project;
+        for (index, weapon) in project.weapons.iter_mut().enumerate() {
+            if weapon.patch != patch
+                || (index != source
+                    && !(move_selection
+                        && self.selection.selected_entries.contains(&(false, index))))
+            {
+                continue;
+            }
+            if let Some(class) = change_class {
+                weapon.sidebar_class = class;
+                if weapon
+                    .sidebar_folder
+                    .and_then(|id| project.weapon_folders.get(id))
+                    .and_then(|folder| folder.class)
+                    .is_some_and(|class| class != sidebar_class(weapon))
+                {
+                    weapon.sidebar_folder = None;
+                }
+            } else {
+                weapon.sidebar_folder = folder;
+                if let Some(class) = folder
+                    .and_then(|id| project.weapon_folders.get(id))
+                    .and_then(|folder| folder.class)
+                {
+                    weapon.sidebar_class = Some(class);
+                }
+            }
+            self.selection.collapsed_weapons[usize::from(patch)] = false;
+            self.selection
+                .collapsed_weapon_nodes
+                .remove(&WeaponBranch::Class(patch, sidebar_class(weapon)));
+            if let Some(id) = weapon.sidebar_folder {
+                self.selection
+                    .collapsed_weapon_nodes
+                    .remove(&WeaponBranch::Folder(id));
+            }
+        }
+        self.dialogs.entry_menu = None;
+        self.dialogs.organise_menu = None;
+        self.render_cache.clear();
+        self.save()
+    }
+
+    pub(super) fn organisation_panel(&self, menu: &OrganiseMenu, cx: &mut Context<Self>) -> Div {
+        let panel = div()
+            .w(px(250.))
+            .p_2()
+            .bg(rgb(theme_color(SIDEBAR)))
+            .border_1()
+            .border_color(rgb(theme_color(LINE)))
+            .rounded_lg();
+        let Some((_, project)) = &self.project else {
+            return panel;
+        };
+        match menu {
+            OrganiseMenu::Class => {
+                let current = project
+                    .weapons
+                    .get(self.selection.selected)
+                    .and_then(|entry| entry.sidebar_class);
+                panel.child(heading("SIDEBAR CLASS")).children(
+                    std::iter::once(None)
+                        .chain(Archetype::ALL.into_iter().map(Some))
+                        .enumerate()
+                        .map(|(id, class)| {
+                            control(
+                                ("choose-class", id),
+                                format!(
+                                    "{}{}",
+                                    if class == current { "✓ " } else { "" },
+                                    class.map_or("Automatic", Archetype::label)
+                                ),
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    let result = this.organise_weapon(Some(class), None);
+                                    this.report(result, cx);
+                                },
+                            ))
+                        }),
+                )
+            }
+            OrganiseMenu::Move => {
+                let Some(entry) = project.weapons.get(self.selection.selected) else {
+                    return panel;
+                };
+                let patch = entry.patch;
+                panel
+                    .child(heading("MOVE TO FOLDER"))
+                    .child(
+                        control("remove-folder", "No folder (show in class)").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                let result = this.organise_weapon(None, None);
+                                this.report(result, cx);
+                            }),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .id("weapon-folder-list")
+                            .max_h(px(260.))
+                            .overflow_y_scroll()
+                            .children(
+                                project
+                                    .weapon_folders
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, folder)| folder.patch == patch)
+                                    .map(|(id, folder)| {
+                                        control(
+                                            ("choose-folder", id),
+                                            folder.class.map_or_else(
+                                                || folder.name.clone(),
+                                                |class| {
+                                                    format!("{} / {}", class.label(), folder.name)
+                                                },
+                                            ),
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                let result = this.organise_weapon(None, Some(id));
+                                                this.report(result, cx);
+                                            }),
+                                        )
+                                    }),
+                            ),
+                    )
+            }
+            OrganiseMenu::NewFolder { name, class, .. } => panel
+                .child(heading("NEW FOLDER"))
+                .child(
+                    div()
+                        .pt_2()
+                        .child(class.map_or("Folder at group level", Archetype::label)),
+                )
+                .child(
+                    div()
+                        .my_2()
+                        .px_2()
+                        .flex()
+                        .rounded_md()
+                        .bg(rgb(theme_color(INPUT)))
+                        .child(self.text_input(
+                            "weapon-folder-name",
+                            Target::Folder,
+                            name.clone(),
+                            "Type a folder name",
+                            cx,
+                        )),
+                )
+                .child(
+                    control("create-weapon-folder", "Create folder").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            let result = this.create_sidebar_folder();
+                            this.report(result, cx);
+                        },
+                    )),
+                ),
+        }
+    }
+
+    pub(super) fn entry_context_menu(
+        &self,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        if let Some(state) = &self.dialogs.organise_menu {
+            let panel = div()
+                .id("weapon-organisation")
+                .occlude()
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.dialogs.entry_menu = None;
+                    this.dialogs.organise_menu = None;
+                    cx.notify();
+                }))
+                .child(self.organisation_panel(state, cx));
+            return deferred(
+                anchored()
+                    .position(position)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(panel),
+            )
+            .with_priority(2);
+        }
+        let menu = div()
+            .id("entry-context")
+            .occlude()
+            .w(px(208.))
+            .p_1()
+            .bg(rgb(theme_color(CHROME)))
+            .border_1()
+            .border_color(rgb(theme_color(LINE)))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.dialogs.entry_menu = None;
+                cx.notify();
+            }))
+            .child(
+                control("copy-entry-id", "Copy game ID")
+                    .on_click(cx.listener(|this, _, _, cx| this.copy_entry_values(false, cx))),
+            )
+            .child(
+                control("copy-entry-hash", "Copy hash")
+                    .on_click(cx.listener(|this, _, _, cx| this.copy_entry_values(true, cx))),
+            )
+            .child(
+                control("edit-entry-id", "Rename game ID").on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.dialogs.entry_menu = None;
+                        if let Some((index, node)) = this.entry().and_then(|entry| {
+                            entry
+                                .children
+                                .iter()
+                                .enumerate()
+                                .find(|(_, node)| node.tag == "Name")
+                        }) {
+                            this.begin_input(
+                                Target::Property(vec![index], None),
+                                node.text.clone(),
+                            );
+                            this.open_sections.insert(Section::General);
+
+                            window.focus(&this.focus, cx);
+                        }
+                        cx.notify();
+                    },
+                )),
+            )
+            .when(!self.selection.components, |menu| {
+                menu.child(control("change-sidebar-class", "Change class...").on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.dialogs.organise_menu = Some(OrganiseMenu::Class);
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    }),
+                ))
+                .child(
+                    control("move-sidebar-folder", "Move to folder...").on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.dialogs.organise_menu = Some(OrganiseMenu::Move);
+                            window.focus(&this.focus, cx);
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(
+                    control("duplicate-entry", "Duplicate").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.dialogs.entry_menu = None;
+                            let result = this.duplicate_selected_weapon();
+                            this.report(result, cx);
+                        },
+                    )),
+                )
+                .child(control("delete-entry", "Delete…").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.dialogs.entry_menu = None;
+                        let result = this.delete_selected_weapon();
+                        this.report(result, cx);
+                    },
+                )))
+            })
+            .child(
+                control(
+                    "reveal-entry",
+                    if cfg!(target_os = "macos") {
+                        "Reveal assets in Finder"
+                    } else {
+                        "Reveal assets in Explorer"
+                    },
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.dialogs.entry_menu = None;
+                    let result = this.reveal_entry_asset();
+                    this.report(result, cx);
+                })),
+            );
+        deferred(
+            anchored()
+                .position(position)
+                .snap_to_window_with_margin(px(8.))
+                .child(menu),
+        )
+        .with_priority(2)
+    }
+    pub(super) fn entry_row(
+        &self,
+        index: usize,
+        components: bool,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let label = if name.is_empty() { "(unnamed)" } else { name };
+        let selected = self
+            .selection
+            .selected_entries
+            .contains(&(components, index))
+            || (self.selection.selected == index && self.selection.components == components);
+        let dirty = self.dirty_entries.contains(&(components, index))
+            || (self.selection.components == components
+                && self.selection.selected == index
+                && self
+                    .input
+                    .as_ref()
+                    .is_some_and(input::Session::changed_field));
+        bare_control((if components { "component" } else { "weapon" }, index), "")
+            .w_full()
+            .relative()
+            .h(px(34.))
+            .px_3()
+            .group("weapon-row")
+            .gap_2()
+            .text_size(px(if components { 13. } else { 14. }))
+            .child(
+                icon(if components {
+                    "mesh"
+                } else {
+                    self.project
+                        .as_ref()
+                        .and_then(|(_, project)| project.weapons.get(index))
+                        .map_or("weapon", |entry| archetype_icon(sidebar_class(entry)))
+                })
+                .size(px(if components { 14. } else { 16. })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .when(!components, |label| {
+                        label.group_hover("weapon-row", |style| style.pr(px(61.)))
+                    })
+                    .child(label.to_owned()),
+            )
+            .when(!components, |row| {
+                row.on_drag(
+                    WeaponDrag {
+                        index,
+                        name: label.to_owned(),
+                    },
+                    |drag, _, _, cx| cx.new(|_| drag.clone()),
+                )
+            })
+            .when(dirty, |row| {
+                row.child(div().text_color(rgb(theme_color(ACCENT))).child("●"))
+            })
+            .when(selected, |row| {
+                row.bg(rgb(theme_color(HOVER)))
+                    .text_color(rgb(theme_color(ACCENT)))
+            })
+            .hover(|row| row.bg(rgb(theme_color(HOVER))))
+            .when(!components, |row| {
+                row.child(
+                    div()
+                        .absolute()
+                        .right(px(6.))
+                        .flex()
+                        .gap_1()
+                        .invisible()
+                        .group_hover("weapon-row", |style| style.visible())
+                        .children(
+                            [(false, "copy", "Duplicate"), (true, "delete", "Delete")].map(
+                                |(remove, glyph, title)| {
+                                    bare_control((title, index), "")
+                                        .size(px(28.))
+                                        .px_0()
+                                        .justify_center()
+                                        .child(icon(glyph))
+                                        .hover(|button| button.bg(rgb(theme_color(INPUT))))
+                                        .tooltip(move |_, cx| {
+                                            cx.new(|_| FullValueTooltip(title.into())).into()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.select_entry(false, index);
+
+                                            this.preview = None;
+                                            let result = if remove {
+                                                this.delete_selected_weapon()
+                                            } else {
+                                                this.duplicate_selected_weapon()
+                                            };
+                                            this.report(result, cx);
+                                        }))
+                                },
+                            ),
+                        ),
+                )
+            })
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseUpEvent, _, cx| {
+                    if !this
+                        .selection
+                        .selected_entries
+                        .contains(&(components, index))
+                    {
+                        this.selection.selected_entries.clear();
+                        this.selection.selected_entries.insert((components, index));
+                    }
+                    this.select_entry(components, index);
+
+                    this.preview = None;
+                    this.dialogs.menu = None;
+                    this.dialogs.organise_menu = None;
+                    this.dialogs.entry_menu = Some(event.position);
+                    cx.notify();
+                }),
+            )
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                if let Err(err) = this.commit_input() {
+                    this.report(Err(err), cx);
+                    return;
+                }
+                if shortcut_modifier(&event.modifiers()) {
+                    if this.selection.selected_entries.is_empty() {
+                        this.selection
+                            .selected_entries
+                            .insert((this.selection.components, this.selection.selected));
+                    }
+                    if !this.selection.selected_entries.insert((components, index)) {
+                        this.selection.selected_entries.remove(&(components, index));
+                    }
+                } else {
+                    this.selection.selected_entries.clear();
+                    this.selection.selected_entries.insert((components, index));
+                }
+                this.select_entry(components, index);
+                this.start_job(cx);
+
+                this.preview = None;
+                cx.notify();
+            }))
+    }
+}

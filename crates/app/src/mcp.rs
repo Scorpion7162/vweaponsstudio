@@ -28,10 +28,15 @@ fn respond(request: &Value) -> Option<Value> {
     let params = &request["params"];
     let result = match request["method"].as_str() {
         Some("initialize") => {
-            let version = match params["protocolVersion"].as_str() {
-                Some(v @ ("2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25")) => v,
-                _ => "2025-11-25",
-            };
+            let version = params["protocolVersion"]
+                .as_str()
+                .filter(|v| {
+                    matches!(
+                        *v,
+                        "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25"
+                    )
+                })
+                .unwrap_or("2025-11-25");
             json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"vweapons-studio","version":env!("CARGO_PKG_VERSION")}})
         }
         Some("ping") => json!({}),
@@ -98,36 +103,78 @@ fn call(params: &Value) -> Result<String> {
 }
 
 pub struct LocalServer {
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    server: std::sync::Arc<tiny_http::Server>,
+    listener: Option<std::thread::JoinHandle<()>>,
 }
 
 impl LocalServer {
     pub fn start(port: u16) -> Result<Self> {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        };
-        let server = tiny_http::Server::http(("127.0.0.1", port))
-            .map_err(|error| anyhow::anyhow!("Could not start MCP on port {port}: {error}"))?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopped = stop.clone();
-        std::thread::spawn(move || {
-            while !stopped.load(Ordering::Relaxed) {
-                if let Ok(Some(request)) =
-                    server.recv_timeout(std::time::Duration::from_millis(250))
-                {
-                    handle_http(request, port);
+        // tiny_http wakes its own accept thread asynchronously on drop.
+        let mut retries = 5;
+        let socket = loop {
+            match std::net::TcpListener::bind(("127.0.0.1", port)) {
+                Ok(socket) => break socket,
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && retries > 0 => {
+                    retries -= 1;
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => {
+                    return Err(e).with_context(|| format!("Could not start MCP on port {port}"));
                 }
             }
-        });
-        Ok(Self { stop })
+        };
+        let server = std::sync::Arc::new(
+            tiny_http::Server::from_listener(socket, None)
+                .map_err(|error| anyhow::anyhow!("Could not start MCP on port {port}: {error}"))?,
+        );
+        let incoming = server.clone();
+        // Keep slow request bodies off the listener so shutdown never joins a client read.
+        let (send, receive) = std::sync::mpsc::sync_channel(4);
+        std::thread::Builder::new()
+            .name("mcp-worker".into())
+            .spawn(move || {
+                for request in receive {
+                    handle_http(request, port);
+                }
+            })?;
+        let listener = std::thread::Builder::new()
+            .name("mcp-listener".into())
+            .spawn(move || {
+                while let Ok(request) = incoming.recv() {
+                    if let Err(e) = send.try_send(request) {
+                        let request = match e {
+                            std::sync::mpsc::TrySendError::Full(r) => r,
+                            std::sync::mpsc::TrySendError::Disconnected(_) => break,
+                        };
+                        let _ = request.respond(tiny_http::Response::empty(503));
+                    }
+                }
+            })?;
+        Ok(Self {
+            server,
+            listener: Some(listener),
+        })
     }
 }
 
 impl Drop for LocalServer {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.server.unblock();
+        if let Some(listener) = self.listener.take() {
+            let _ = listener.join();
+        }
     }
+}
+
+#[test]
+fn immediate_restart_reuses_port() -> Result<()> {
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))?
+        .local_addr()?
+        .port();
+    for _ in 0..20 {
+        drop(LocalServer::start(port)?);
+    }
+    Ok(())
 }
 
 fn handle_http(mut request: tiny_http::Request, port: u16) {
@@ -171,5 +218,51 @@ fn handle_http(mut request: tiny_http::Request, port: u16) {
         let _ = request.respond(Response::from_string(reply.to_string()).with_header(content_type));
     } else {
         let _ = request.respond(Response::empty(202));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negotiates_only_supported_protocol_versions() {
+        for (requested, expected) in [("2025-03-26", "2025-03-26"), ("unknown", "2025-11-25")] {
+            let reply=super::respond(&serde_json::json!({"id":1,"method":"initialize","params":{"protocolVersion":requested}})).unwrap();
+            assert_eq!(reply["result"]["protocolVersion"], expected);
+        }
+    }
+    #[test]
+    fn inspect_and_preview_saved_project_without_mutating_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut project = WeaponPackProject::new("Example");
+        project.add_base_weapon(
+            "WEAPON_DEMO",
+            vweapons_core::Archetype::Pistol,
+            None,
+            "demo",
+            vec![],
+        )?;
+        project.save(dir.path())?;
+        let invoke = |name: &str, file: &str| {
+            let request = json!({"jsonrpc":"2.0","id":5,"method":"tools/call",
+                "params":{"name":name,"arguments":{"folder":dir.path(),"file":file}}});
+            respond(&request).unwrap()["result"].clone()
+        };
+        let info = invoke("inspect_project", "");
+        assert!(
+            info["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("WEAPON_DEMO")
+        );
+        let files = project.compile()?;
+        for (name, text) in files {
+            assert_eq!(invoke("preview_file", &name)["content"][0]["text"], text);
+        }
+        assert_eq!(invoke("preview_file", "missing")["isError"], true);
+        assert_eq!(invoke("unknown", "")["isError"], true);
+        assert_eq!(WeaponPackProject::load(dir.path())?, project);
+        Ok(())
     }
 }

@@ -533,3 +533,62 @@ data_file 'WEAPONCOMPONENTSINFO_FILE' 'c.meta'
     assert_eq!(reimported.weapons.len(), 1);
     Ok(())
 }
+
+#[test]
+fn every_builder_preset_can_be_edited_saved_and_reopened() -> anyhow::Result<()> {
+    use vweapons_core::{Archetype, BaseWeapon};
+    let temp = tempdir()?;
+    let mut project = WeaponPackProject::new("All presets");
+    for class in Archetype::ALL {
+        let presets = BaseWeapon::for_class(class);
+        assert!(!presets.is_empty());
+        for &base in presets {
+            let index = project.weapons.len();
+            let id = format!("WEAPON_QA_{index}");
+            project.add_base_weapon(&id, class, Some(base), &format!("fixture_{index}"), vec![])?;
+            assert_eq!(project.weapons[index].info.field("Name"), id);
+            assert!(project.check_weapon_id(&id, None).is_err());
+            let duplicate = project.duplicate_weapon(index)?;
+            assert!(project.rename_weapon(duplicate, &id).is_err());
+            project.rename_weapon(duplicate, "WEAPON_QA_COPY")?;
+            project.remove_weapon(duplicate)?;
+        }
+    }
+    project.save(temp.path())?;
+    let loaded = WeaponPackProject::load(temp.path())?;
+    assert_eq!(loaded.compile()?, project.compile()?);
+    assert_eq!(loaded.weapons.len(), project.weapons.len());
+    Ok(())
+}
+
+#[test]
+fn repeat_import_save_export_and_reopen() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let source = root.join("original.meta");
+    fs::write(&source, weapon("WEAPON_TEST"))?;
+    let dest = root.join("managed");
+    for i in 0..50 {
+        let project = root.join(format!("project_{i}"));
+        let mut pack = WeaponPackProject::import_replacement(&source, &project)?;
+        pack.author = format!("cycle {i}");
+        pack.autosave(&project, 2)?;
+        let reopened = WeaponPackProject::load(&project)?;
+        assert_eq!(pack, reopened);
+        reopened.folder_progress(
+            &project,
+            &dest,
+            Default::default(),
+            &Default::default(),
+            i > 0,
+        )?;
+        reopened.build_zip(
+            &project,
+            &root.join(format!("export_{i}.zip")),
+            Default::default(),
+        )?;
+        let reimport = WeaponPackProject::import(&dest, &root.join(format!("roundtrip_{i}")))?;
+        assert_eq!(reimport.weapons[0].info, reopened.weapons[0].info);
+    }
+    Ok(())
+}

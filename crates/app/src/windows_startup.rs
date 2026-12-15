@@ -39,50 +39,6 @@ pub fn check() -> Result<()> {
     }
 }
 
-pub fn startup_log_path() -> std::path::PathBuf {
-    std::env::temp_dir().join("vweapons-studio-portable-launch.log")
-}
-
-pub fn log_startup(stage: &str) {
-    use std::io::Write;
-    if let Ok(mut log) = std::fs::OpenOptions::new()
-        .append(true)
-        .open(startup_log_path())
-    {
-        let _ = writeln!(log, "{stage}");
-    }
-}
-
-pub fn record_startup_panic() {
-    let mode = if cfg!(debug_assertions) {
-        "debug"
-    } else {
-        "release"
-    };
-    let executable = std::env::current_exe().ok();
-    let location = executable
-        .as_deref()
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|| "unknown".into());
-    let size = executable
-        .and_then(|path| std::fs::metadata(path).ok())
-        .map(|metadata| metadata.len())
-        .unwrap_or(0);
-    let _ = std::fs::write(
-        startup_log_path(),
-        format!(
-            "vWeapons Studio {} ({mode})\nExecutable: {location}\nSize: {size} bytes\nLaunch time: {:?}\n",
-            env!("CARGO_PKG_VERSION"),
-            std::time::SystemTime::now()
-        ),
-    );
-    let default = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |panic| {
-        log_startup(&panic.to_string());
-        default(panic);
-    }));
-}
-
 pub fn attach_cli_console() {
     use windows::Win32::System::Console::{
         ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
