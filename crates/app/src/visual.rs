@@ -305,7 +305,7 @@ impl Editor {
                 // Keep the real Save dialog, but isolate the smoke test from the
                 // runner's remembered shell folder and extension preferences.
                 #[cfg(all(test, windows))]
-                let dialog = dialog.set_directory(std::env::current_dir().ok()?);
+                let dialog = crate::windows_ui::preset(dialog);
                 dialog.save_file()
             },
             move |editor, dest| {

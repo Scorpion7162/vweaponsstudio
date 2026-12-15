@@ -78,13 +78,11 @@ fn editor_smoke() -> Result<()> {
             if handled.contains(&step) {
                 continue;
             }
-            if step == 22 {
-                // Accept the default filename in the isolated folder. Replacing
-                // its text while the shell initializes can select another path.
-                if !accept_save(dialog) {
+            if step == 22 || step >= 31 {
+                if !accept_dialog(dialog) {
                     continue;
                 }
-            } else if step < 31 {
+            } else {
                 if !matches!(step, 9..=12) {
                     continue;
                 }
@@ -96,21 +94,6 @@ fn editor_smoke() -> Result<()> {
                         Default::default(),
                         Default::default(),
                     );
-                }
-            } else {
-                let cycle = (step - 31) / 6;
-                let file = match (step - 31) % 6 {
-                    0 => format!("published_{cycle}"),
-                    1 => format!("archive_{cycle}.zip"),
-                    2 => "additional.ytd".to_string(),
-                    3 => "unsupported.meta".to_string(),
-                    4 => "damaged/project.json".to_string(),
-                    _ => "project/project.json".to_string(),
-                };
-                // Let the shell finish applying its initial folder and filename.
-                std::thread::sleep(Duration::from_millis(300));
-                if !choose(dialog, &root.join(file.replace('/', "\\"))) {
-                    continue;
                 }
             }
             handled.insert(step);
@@ -133,7 +116,36 @@ fn dialog_cycles() -> usize {
         .clamp(1, 30)
 }
 
-fn accept_save(dialog: windows::Win32::Foundation::HWND) -> bool {
+// Set paths before Show. Editing the shell's ComboBox after a fixed delay can
+// race its initialization and silently accept the runner's Documents folder.
+pub(super) fn preset(dialog: rfd::FileDialog) -> rfd::FileDialog {
+    let root = std::env::current_dir().unwrap();
+    let stage: usize = fs::read_to_string(root.join("stage"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    if stage == 22 {
+        return dialog.set_directory(root);
+    }
+    if stage < 31 {
+        return dialog;
+    }
+    let cycle = (stage - 31) / 6;
+    let file = match (stage - 31) % 6 {
+        0 => format!("published_{cycle}"),
+        1 => format!("archive_{cycle}.zip"),
+        2 => "additional.ytd".into(),
+        3 => "unsupported.meta".into(),
+        4 => "damaged/project.json".into(),
+        _ => "project/project.json".into(),
+    };
+    let path = root.join(file);
+    dialog
+        .set_directory(path.parent().unwrap())
+        .set_file_name(path.file_name().unwrap().to_str().unwrap())
+}
+
+fn accept_dialog(dialog: windows::Win32::Foundation::HWND) -> bool {
     use windows::Win32::Foundation::WPARAM;
     use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
     use windows::Win32::UI::WindowsAndMessaging::{GetDlgItem, PostMessageW, WM_COMMAND};
@@ -141,60 +153,6 @@ fn accept_save(dialog: windows::Win32::Foundation::HWND) -> bool {
     unsafe {
         GetDlgItem(Some(dialog), 1).is_ok_and(|button| IsWindowEnabled(button).as_bool())
             && PostMessageW(Some(dialog), WM_COMMAND, WPARAM(1), Default::default()).is_ok()
-    }
-}
-
-fn choose(dialog: windows::Win32::Foundation::HWND, path: &Path) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::{
-        Foundation::{HWND, LPARAM, WPARAM},
-        UI::WindowsAndMessaging::*,
-    };
-    unsafe extern "system" fn find(hwnd: HWND, param: LPARAM) -> windows::core::BOOL {
-        let mut buf = [0u16; 32];
-        // SAFETY: EnumChildWindows supplies the HWND and a live, exclusive Option<HWND> for this synchronous callback. Both class reads use the stack buffer length.
-        unsafe {
-            if IsWindowVisible(hwnd).as_bool()
-                && GetClassNameW(hwnd, &mut buf) == 4
-                && buf[..4].iter().copied().eq("Edit".encode_utf16())
-                && let Ok(parent) = GetParent(hwnd)
-                && GetClassNameW(parent, &mut buf) == 8
-                && buf[..8].iter().copied().eq("ComboBox".encode_utf16())
-            {
-                *(param.0 as *mut Option<HWND>) = Some(hwnd);
-                return windows::core::BOOL(0);
-            }
-        }
-        windows::core::BOOL(1)
-    }
-    let mut edit: Option<HWND> = None;
-    let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-    // SAFETY: Enumeration returns before edit leaves scope. WM_SETTEXT uses a terminated UTF-16 buffer for the synchronous message.
-    unsafe {
-        let _ = EnumChildWindows(
-            Some(dialog),
-            Some(find),
-            LPARAM((&mut edit as *mut Option<HWND>) as isize),
-        );
-        let Some(edit) = edit else {
-            return false;
-        };
-        let mut result = 0;
-        if SendMessageTimeoutW(
-            edit,
-            WM_SETTEXT,
-            WPARAM(0),
-            LPARAM(name.as_ptr() as isize),
-            SMTO_ABORTIFHUNG,
-            1500,
-            Some(&mut result),
-        )
-        .0 == 0
-            || result == 0
-        {
-            return false;
-        }
-        PostMessageW(Some(dialog), WM_COMMAND, WPARAM(1), LPARAM(0)).is_ok()
     }
 }
 

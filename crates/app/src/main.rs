@@ -325,9 +325,11 @@ impl Editor {
         ensure!(self.project.is_some(), "Open a project first");
         self.pick(
             move || {
-                rfd::FileDialog::new()
-                    .add_filter("Metadata or templates", &["meta", "json"])
-                    .pick_files()
+                let dialog =
+                    rfd::FileDialog::new().add_filter("Metadata or templates", &["meta", "json"]);
+                #[cfg(all(test, windows))]
+                let dialog = windows_ui::preset(dialog);
+                dialog.pick_files()
             },
             |editor, files| {
                 let retain = editor.backup_retention();
@@ -363,9 +365,10 @@ impl Editor {
         ensure!(self.project.is_some(), "Open a project first");
         self.pick(
             move || {
-                rfd::FileDialog::new()
-                    .add_filter("Streaming assets", &["ydr", "ytd"])
-                    .pick_files()
+                let dialog = rfd::FileDialog::new().add_filter("Streaming assets", &["ydr", "ytd"]);
+                #[cfg(all(test, windows))]
+                let dialog = windows_ui::preset(dialog);
+                dialog.pick_files()
             },
             |editor, files| {
                 let retain = editor.backup_retention();
@@ -476,11 +479,12 @@ impl Editor {
         let preferences = self.preferences.clone();
         #[cfg(windows)]
         return self.dialog_job(move || {
-            let Some(path) = preferences
+            let dialog = preferences
                 .project_dialog()
-                .add_filter("Project JSON", &["json"])
-                .pick_file()
-            else {
+                .add_filter("Project JSON", &["json"]);
+            #[cfg(test)]
+            let dialog = windows_ui::preset(dialog);
+            let Some(path) = dialog.pick_file() else {
                 return Ok(JobResult::DialogCancelled);
             };
             let folder = path.parent().context("Missing project folder")?.to_owned();
@@ -649,10 +653,12 @@ impl Editor {
         }
         self.pick(
             move || {
-                rfd::FileDialog::new()
+                let dialog = rfd::FileDialog::new()
                     .set_title("Export to a new destination")
-                    .set_file_name(name)
-                    .save_file()
+                    .set_file_name(name);
+                #[cfg(all(test, windows))]
+                let dialog = windows_ui::preset(dialog);
+                dialog.save_file()
             },
             move |editor, destination| editor.queue_export(destination, zip),
         )
