@@ -60,6 +60,7 @@ impl Node {
                         ));
                     }
                     if matches!(event, Event::Start(_)) {
+                        anyhow::ensure!(stack.len() < 96, "XML nesting exceeds 96 levels");
                         stack.push(node);
                     } else {
                         stack

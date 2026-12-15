@@ -283,7 +283,7 @@ pub struct ExportGuide {
     pub inventory_entries: Option<String>,
 }
 
-fn export_resource_name(destination: &Path, zip: bool) -> Result<&str> {
+pub(crate) fn export_resource_name(destination: &Path, zip: bool) -> Result<&str> {
     let name = if zip {
         destination.file_stem()
     } else {
@@ -384,16 +384,14 @@ fn normalize_slots(root: &mut Node) -> Result<()> {
                     .children
                     .iter_mut()
                     .find(|node| node.tag == "OrderNumber")
-                {
-                    if let Some((_, value)) =
+                    && let Some((_, value)) =
                         order.attributes.iter_mut().find(|(key, _)| key == "value")
-                    {
-                        let mut number: u32 = value.parse()?;
-                        while !used.insert(number) {
-                            number = number.checked_add(1).context("Slot order overflow")?;
-                        }
-                        *value = number.to_string();
+                {
+                    let mut number: u32 = value.parse()?;
+                    while !used.insert(number) {
+                        number = number.checked_add(1).context("Slot order overflow")?;
                     }
+                    *value = number.to_string();
                 }
             }
         }
@@ -406,10 +404,9 @@ pub fn hash_name(name: &str) -> u32 {
         .strip_prefix("0x")
         .or_else(|| name.strip_prefix("0X"))
         .or_else(|| name.strip_prefix("hash_"))
+        && let Ok(hash) = u32::from_str_radix(value, 16)
     {
-        if let Ok(hash) = u32::from_str_radix(value, 16) {
-            return hash;
-        }
+        return hash;
     }
     let mut hash = 0_u32;
     for byte in name.bytes() {
@@ -761,17 +758,17 @@ impl WeaponPackProject {
             .collect();
         let mut warnings = Vec::new();
         for asset in &self.assets {
-            if let Some((stem, extension)) = asset.rsplit_once('.') {
-                if extension.eq_ignore_ascii_case("ydr")
-                    && !stem.ends_with("_hi")
-                    && !stem.ends_with("+hi")
-                    && !texture_stems.contains(&stem.to_ascii_lowercase())
-                {
-                    if asset_name(asset).is_err() {
-                        warnings.push(format!("Invalid model filename {asset}."));
-                        continue;
-                    }
-                    match crate::ydr::has_embedded_textures(&folder.join("assets").join(asset)) {
+            if let Some((stem, extension)) = asset.rsplit_once('.')
+                && extension.eq_ignore_ascii_case("ydr")
+                && !stem.ends_with("_hi")
+                && !stem.ends_with("+hi")
+                && !texture_stems.contains(&stem.to_ascii_lowercase())
+            {
+                if asset_name(asset).is_err() {
+                    warnings.push(format!("Invalid model filename {asset}."));
+                    continue;
+                }
+                match crate::ydr::has_embedded_textures(&folder.join("assets").join(asset)) {
                         Ok(true) => {}
                         Ok(false) => warnings.push(format!(
                             "The model {asset} has no matching external texture ({stem}.ytd) or embedded texture dictionary."
@@ -780,7 +777,6 @@ impl WeaponPackProject {
                             "Could not check embedded textures in {asset}: {error}."
                         )),
                     }
-                }
             }
         }
         for component in &self.components {
@@ -813,6 +809,15 @@ impl WeaponPackProject {
         destination: &Path,
         options: BuildOptions,
     ) -> Result<ExportGuide> {
+        self.zip_progress(project_folder, destination, options, &Default::default())
+    }
+    pub fn zip_progress(
+        &self,
+        project_folder: &Path,
+        destination: &Path,
+        options: BuildOptions,
+        progress: &crate::ExportProgress,
+    ) -> Result<ExportGuide> {
         use std::io::Write;
         ensure!(!destination.exists(), "Build destination already exists");
         let parent = destination
@@ -821,10 +826,15 @@ impl WeaponPackProject {
             .unwrap_or(Path::new("."));
         let name = export_resource_name(destination, true)?;
         let (files, guide) = self.export_files(name, true, &options)?;
+        progress.begin(files.len() + self.assets.len());
         let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-        let mut zip = zip::ZipWriter::new(staged.as_file_mut());
+        let mut zip = zip::ZipWriter::new(std::io::BufWriter::with_capacity(
+            128 * 1024,
+            staged.as_file_mut(),
+        ));
         let file_options = zip::write::SimpleFileOptions::default();
         for (path, contents) in files {
+            progress.step()?;
             zip.start_file(path, file_options)?;
             zip.write_all(contents.as_bytes())?;
         }
@@ -832,11 +842,12 @@ impl WeaponPackProject {
             asset_name(asset)?;
             let file = fs::File::open(project_folder.join("assets").join(asset))
                 .with_context(|| format!("Opening project asset {asset}"))?;
-            let mut input = std::io::BufReader::with_capacity(128 * 1024, file);
+            progress.step()?;
             zip.start_file(format!("stream/{asset}"), file_options)?;
-            std::io::copy(&mut input, &mut zip)?;
+            progress.copy(file, &mut zip)?;
         }
         zip.finish()?.flush()?;
+        progress.check()?;
         staged.persist_noclobber(destination)?;
         Ok(guide)
     }
@@ -847,49 +858,16 @@ impl WeaponPackProject {
         destination: &Path,
         options: BuildOptions,
     ) -> Result<ExportGuide> {
-        let name = export_resource_name(destination, false)?;
-        self.build_resource(project_folder, destination, options, name)
+        self.folder_progress(
+            project_folder,
+            destination,
+            options,
+            &Default::default(),
+            false,
+        )
     }
 
-    fn build_resource(
-        &self,
-        project_folder: &Path,
-        destination: &Path,
-        options: BuildOptions,
-        name: &str,
-    ) -> Result<ExportGuide> {
-        let (output, guide) = self.export_files(name, false, &options)?;
-        ensure!(!destination.exists(), "Build destination already exists");
-        let parent = destination
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let staged = tempfile::tempdir_in(parent)?;
-        fs::create_dir(staged.path().join("meta"))?;
-        fs::create_dir(staged.path().join("stream"))?;
-        let mut directories = BTreeSet::new();
-        for (path, contents) in output {
-            let destination = staged.path().join(path);
-            if let Some(parent) = destination.parent()
-                && directories.insert(parent.to_owned())
-            {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(destination, contents)?;
-        }
-        for asset in &self.assets {
-            asset_name(asset)?;
-            fs::copy(
-                project_folder.join("assets").join(asset),
-                staged.path().join("stream").join(asset),
-            )
-            .with_context(|| format!("Copying project asset {asset}"))?;
-        }
-        fs::rename(staged.path(), destination)?;
-        Ok(guide)
-    }
-
-    fn export_files(
+    pub(crate) fn export_files(
         &self,
         name: &str,
         zip: bool,
@@ -1016,7 +994,7 @@ impl WeaponPackProject {
             .file_stem()
             .and_then(|name| name.to_str())
             .context("Invalid filename")?;
-        let file = MetaFile::parse(MetaKind::WeaponPatch, &fs::read_to_string(meta)?)?;
+        let file = MetaFile::parse(MetaKind::WeaponPatch, &crate::read_text(meta)?)?;
         let parent = destination
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
@@ -1054,7 +1032,7 @@ impl WeaponPackProject {
             .file_name()
             .and_then(|name| name.to_str())
             .context("Missing resource folder name")?;
-        let manifest = fs::read_to_string(resource.join("fxmanifest.lua"))?;
+        let manifest = crate::read_text(resource.join("fxmanifest.lua"))?;
         let declarations = data_files(&manifest)?;
         ensure!(
             !declarations.is_empty(),
@@ -1141,7 +1119,7 @@ impl WeaponPackProject {
                     continue;
                 }
                 let relative = &candidates[index];
-                let mut file = MetaFile::parse(kind, &fs::read_to_string(resource.join(relative))?)
+                let mut file = MetaFile::parse(kind, &crate::read_text(resource.join(relative))?)
                     .with_context(|| format!("Parsing {}", relative.display()))?;
                 layout.push(SourceLayout::capture(
                     &mut file,

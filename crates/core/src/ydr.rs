@@ -56,8 +56,10 @@ pub(crate) fn page_size(flags: u32) -> u64 {
 
 pub(crate) fn texture_offsets(system: &[u8], drawable: bool) -> io::Result<Vec<usize>> {
     // Drawable -> shader group -> embedded texture dictionary -> texture pointer list.
-    let pointer = |offset| -> io::Result<Option<usize>> {
-        let bytes = system.get(offset..offset + 8).ok_or_else(invalid)?;
+    let pointer = |offset: usize| -> io::Result<Option<usize>> {
+        let bytes = system
+            .get(offset..offset.checked_add(8).ok_or_else(invalid)?)
+            .ok_or_else(invalid)?;
         let address = u64::from_le_bytes(bytes.try_into().unwrap());
         if address == 0 {
             return Ok(None);
@@ -72,7 +74,7 @@ pub(crate) fn texture_offsets(system: &[u8], drawable: bool) -> io::Result<Vec<u
         let Some(shaders) = pointer(0x10)? else {
             return Ok(Vec::new());
         };
-        let Some(dictionary) = pointer(shaders + 8)? else {
+        let Some(dictionary) = pointer(shaders.checked_add(8).ok_or_else(invalid)?)? else {
             return Ok(Vec::new());
         };
         dictionary
@@ -80,15 +82,26 @@ pub(crate) fn texture_offsets(system: &[u8], drawable: bool) -> io::Result<Vec<u
         0
     };
     let count_bytes = system
-        .get(dictionary + 0x38..dictionary + 0x3a)
+        .get(
+            dictionary.checked_add(0x38).ok_or_else(invalid)?
+                ..dictionary.checked_add(0x3a).ok_or_else(invalid)?,
+        )
         .ok_or_else(invalid)?;
     let count = u16::from_le_bytes(count_bytes.try_into().unwrap()) as usize;
     if count == 0 {
         return Ok(Vec::new());
     }
-    let textures = pointer(dictionary + 0x30)?.ok_or_else(invalid)?;
+    let textures =
+        pointer(dictionary.checked_add(0x30).ok_or_else(invalid)?)?.ok_or_else(invalid)?;
     (0..count)
-        .map(|index| pointer(textures + index * 8)?.ok_or_else(invalid))
+        .map(|index| {
+            pointer(
+                textures
+                    .checked_add(index.checked_mul(8).ok_or_else(invalid)?)
+                    .ok_or_else(invalid)?,
+            )?
+            .ok_or_else(invalid)
+        })
         .collect()
 }
 

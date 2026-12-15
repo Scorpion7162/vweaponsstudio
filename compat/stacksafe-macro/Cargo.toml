@@ -1,0 +1,11 @@
+[package]
+name = "stacksafe-macro"
+version = "0.1.4"
+edition = "2024"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+upstream = { package = "stacksafe-macro", version = "=1.0.3" }

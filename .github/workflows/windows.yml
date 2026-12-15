@@ -19,13 +19,21 @@ jobs:
         with:
           persist-credentials: false
       - name: Install stable Rust
-        run: rustup toolchain install stable --profile minimal --component rustfmt
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - name: Check formatting
         run: cargo +stable fmt --all -- --check
+      - name: Lint workspace
+        run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo +stable test --locked --workspace
       - name: Build release
         run: cargo +stable build --locked --release -p vweapons-app
+      - name: Windows editor and native dialog regression
+        env:
+          VWS_DIALOG_CYCLES: "3"
+        run: |
+          $env:VWS_TEST_EXE = (Resolve-Path target/release/vweapons-studio.exe).Path
+          cargo +stable test --locked -p vweapons-app -- --ignored --exact windows_ui::editor_smoke --nocapture
       - name: Package and verify version
         id: package
         shell: pwsh

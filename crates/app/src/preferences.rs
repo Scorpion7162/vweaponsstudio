@@ -17,6 +17,7 @@ pub enum Theme {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
+    pub profiles: Vec<ExportProfile>,
     pub theme: Theme,
     pub accent: u32,
     pub compact: bool,
@@ -36,6 +37,7 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            profiles: Vec::new(),
             theme: Theme::Carbon,
             accent: 0xf97316,
             compact: false,
@@ -56,11 +58,21 @@ impl Default for Preferences {
 
 impl Preferences {
     pub fn load() -> Self {
-        super::recent_file()
+        let mut settings: Self = super::recent_file()
             .map(|file| file.with_file_name("settings.json"))
-            .and_then(|path| fs::read(path).ok())
+            .and_then(|path| vweapons_core::read_document(&path).ok())
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        settings.normalize();
+        settings
+    }
+    fn normalize(&mut self) {
+        self.backup_count = self.backup_count.min(100);
+        self.profiles.truncate(5);
+        if self.mcp_port < 1024 {
+            self.mcp_enabled = false;
+            self.mcp_port = Self::default().mcp_port;
+        }
     }
 
     pub fn save(&self) -> Result<()> {
@@ -161,4 +173,49 @@ impl Field {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_stored_values_cannot_request_unbounded_work() {
+        let mut p = Preferences {
+            backup_count: usize::MAX,
+            mcp_enabled: true,
+            mcp_port: 0,
+            ..Default::default()
+        };
+        p.normalize();
+        assert_eq!(p.backup_count, 100);
+        assert!(!p.mcp_enabled);
+    }
+
+    #[test]
+    fn invalid_values_leave_the_last_valid_settings_intact() -> Result<()> {
+        let mut prefs = Preferences::default();
+        for (field, valid, invalid) in [
+            (Field::Port, "1024", "1023"),
+            (Field::Backups, "100", "101"),
+            (Field::Autosave, "0", "-1"),
+            (Field::BackupInterval, "65535", "65536"),
+            (Field::Prefix, "weapon_demo_", "bad prefix"),
+        ] {
+            field.apply(&mut prefs, valid)?;
+            assert!(field.apply(&mut prefs, invalid).is_err());
+            assert_eq!(field.value(&prefs), valid.to_ascii_uppercase());
+        }
+        Field::Author.apply(&mut prefs, "  Example  ")?;
+        assert_eq!(prefs.author, "Example");
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExportProfile {
+    pub path: PathBuf,
+    pub zip: bool,
+    pub inventory: bool,
+    pub names: bool,
 }

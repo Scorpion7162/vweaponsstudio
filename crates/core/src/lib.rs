@@ -1,9 +1,13 @@
+mod preview;
+pub use preview::{Bone, Material, Mesh, Part, PixelsPreview};
+mod export;
+pub use export::{ExportProgress, ExportSummary};
 mod builder;
 mod resource;
 mod textures;
 mod xml;
 mod ydr;
-pub use textures::{TextureCompression, TextureInfo};
+pub use textures::{TextureCompression, TextureInfo, TextureResize};
 
 use anyhow::{Context, Result, ensure};
 pub use builder::{Archetype, BaseWeapon};
@@ -16,6 +20,37 @@ use std::{
     path::{Path, PathBuf},
 };
 pub use xml::Node;
+
+// Text documents are parsed in memory. Binary streaming assets are handled separately.
+const DOCUMENT_LIMIT: u64 = 256 * 1024 * 1024;
+
+pub fn read_document(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind};
+    let file = fs::File::open(path)?;
+    let info = file.metadata()?;
+    let invalid = || {
+        Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "Expected a regular document of at most 256 MiB: {}",
+                path.display()
+            ),
+        )
+    };
+    if !info.is_file() || info.len() > DOCUMENT_LIMIT {
+        return Err(invalid());
+    }
+    let mut bytes = Vec::with_capacity(info.len().min(1024 * 1024) as usize);
+    file.take(DOCUMENT_LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > DOCUMENT_LIMIT {
+        return Err(invalid());
+    }
+    Ok(bytes)
+}
+
+pub fn read_text(path: impl AsRef<Path>) -> Result<String> {
+    Ok(String::from_utf8(read_document(path.as_ref())?)?)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WeaponEntry {
@@ -54,7 +89,7 @@ pub struct WeaponTemplate {
 
 impl WeaponTemplate {
     pub fn load(path: &Path) -> Result<Self> {
-        Ok(serde_json::from_slice(&fs::read(path)?)?)
+        Ok(serde_json::from_slice(&read_document(path)?)?)
     }
 }
 
@@ -97,7 +132,8 @@ impl WeaponPackProject {
             weapons: Vec<serde::de::IgnoredAny>,
         }
 
-        let summary: Summary = serde_json::from_slice(&fs::read(folder.join("project.json"))?)?;
+        let summary: Summary =
+            serde_json::from_slice(&read_document(&folder.join("project.json"))?)?;
         ensure!(
             summary.version == 1,
             "Unsupported project version {}",
@@ -106,7 +142,10 @@ impl WeaponPackProject {
         Ok((summary.name, summary.weapons.len()))
     }
     pub fn load(folder: &Path) -> Result<Self> {
-        let project: Self = serde_json::from_slice(&fs::read(folder.join("project.json"))?)?;
+        Self::load_manifest(&folder.join("project.json"))
+    }
+    pub fn load_manifest(path: &Path) -> Result<Self> {
+        let project: Self = serde_json::from_slice(&read_document(path)?)?;
         ensure!(
             project.version == 1,
             "Unsupported project version {}",
@@ -133,6 +172,27 @@ impl WeaponPackProject {
         let mut bytes =
             Vec::with_capacity(current_size.unwrap_or(128).min(16 * 1024 * 1024) as usize);
         serde_json::to_writer(&mut bytes, self)?;
+        ensure!(
+            bytes.len() as u64 <= DOCUMENT_LIMIT,
+            "Project exceeds the 256 MiB document limit"
+        );
+        // Each XML node adds an object and usually an array in JSON. serde_json
+        // can write deeper structures than it can read. Only round-trip unusually
+        // deep trees, before rotating backups or replacing the good manifest.
+        fn deep(node: &Node, remaining: usize) -> bool {
+            remaining == 0 || node.children.iter().any(|n| deep(n, remaining - 1))
+        }
+        if self
+            .weapons
+            .iter()
+            .map(|e| &e.info)
+            .chain(self.components.iter().map(|e| &e.info))
+            .chain(self.metadata.iter().map(|f| &f.root))
+            .any(|node| deep(node, 58))
+        {
+            serde_json::from_slice::<Self>(&bytes)
+                .context("This metadata is too deeply nested to reopen. The existing project has not been replaced")?;
+        }
         if retain == 0
             && let Some(current) = current.as_mut()
             && current_size == Some(bytes.len() as u64)
@@ -148,7 +208,7 @@ impl WeaponPackProject {
         }
         drop(current);
         if retain > 0 && manifest.is_file() {
-            let old = fs::read(&manifest)?;
+            let old = read_document(&manifest)?;
             if old == bytes {
                 return Ok(false);
             }
@@ -266,7 +326,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 pub fn recent_projects(file: &Path) -> Result<Vec<PathBuf>> {
-    match fs::read(file) {
+    match read_document(file) {
         Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
         Err(err) => Err(err.into()),
