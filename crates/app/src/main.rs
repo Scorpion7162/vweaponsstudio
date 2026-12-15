@@ -525,8 +525,7 @@ impl Editor {
                 return Ok(JobResult::DialogCancelled);
             };
             let folder = path.parent().context("Missing project folder")?.to_owned();
-            let project = WeaponPackProject::load(&folder)?;
-            Ok(JobResult::Opened(folder, project))
+            history::open_project(folder)
         });
         #[cfg(not(windows))]
         {
@@ -545,10 +544,7 @@ impl Editor {
 
     fn queue_open(&mut self, folder: PathBuf) {
         self.status = "Opening project…".into();
-        self.job = Some(Box::new(move || {
-            let project = WeaponPackProject::load(&folder)?;
-            Ok(JobResult::Opened(folder, project))
-        }));
+        self.job = Some(Box::new(move || history::open_project(folder)));
     }
     fn import(&mut self, replacement: bool) -> Result<()> {
         self.before_switch()?;
@@ -1895,18 +1891,7 @@ fn launch(startup: Option<PathBuf>) -> Result<()> {
                         };
                         editor.queue_open(folder.to_owned());
                     } else if let Some(folder) = history::recovery() {
-                        editor.job = Some(Box::new(move || {
-                            let saved = WeaponPackProject::load(&folder)?;
-                            if let Some(recovered) = history::recover(&folder) {
-                                Ok(JobResult::Recovered(
-                                    folder,
-                                    saved,
-                                    ProjectSnapshot(std::sync::Arc::new(recovered)),
-                                ))
-                            } else {
-                                Ok(JobResult::Opened(folder, saved))
-                            }
-                        }));
+                        editor.queue_open(folder);
                     } else {
                         Editor::load_recents(cx);
                     }

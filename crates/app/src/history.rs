@@ -283,6 +283,15 @@ pub fn apply_fields(
     Ok(())
 }
 
+// Always check for interrupted edits, including explicit opens after a crash.
+pub(super) fn open_project(folder: PathBuf) -> Result<JobResult> {
+    let saved = WeaponPackProject::load(&folder)?;
+    Ok(match recover(&folder) {
+        Some(snapshot) => JobResult::Recovered(folder, saved, ProjectSnapshot(Arc::new(snapshot))),
+        None => JobResult::Opened(folder, saved),
+    })
+}
+
 pub fn recover(folder: &Path) -> Option<WeaponPackProject> {
     let staged = folder.join(".recovery/project.json");
     let saved = folder.join("project.json");
@@ -363,8 +372,19 @@ mod tests {
         file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1000000000))?;
         drop(file);
         assert_eq!(recover(root), Some(p.clone()));
+        let super::JobResult::Recovered(_, saved, restored) = super::open_project(root.to_owned())?
+        else {
+            panic!("Explicit project open missed a newer recovery snapshot");
+        };
+        assert_ne!(saved.author, p.author);
+        assert_eq!(*restored, p);
+        assert_eq!(WeaponPackProject::load(root)?, saved);
         std::fs::write(checkpoint.join("project.json"), "broken")?;
         assert!(recover(root).is_none());
+        assert!(matches!(
+            super::open_project(root.to_owned())?,
+            super::JobResult::Opened(..)
+        ));
         p.save(&checkpoint)?;
         std::fs::File::options()
             .write(true)
