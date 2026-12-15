@@ -5884,7 +5884,7 @@ dependencies = [
 
 [[package]]
 name = "vweapons-app"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "embed-resource",
@@ -5908,7 +5908,7 @@ dependencies = [
 
 [[package]]
 name = "vweapons-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "flate2",
@@ -5928,7 +5928,7 @@ dependencies = [
 
 [[package]]
 name = "vweapons-renderer"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "bytemuck",
