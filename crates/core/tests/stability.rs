@@ -260,7 +260,11 @@ fn incomplete_projects_never_publish_partial_exports() -> Result<()> {
         assert!(p.build_zip(dir, &zip, Default::default()).is_err());
         assert!(!folder.exists() && !zip.exists());
     }
-    assert_eq!(fs::read_dir(dir)?.count(), 2);
+    let mut names = fs::read_dir(dir)?
+        .map(|e| e.map(|item| item.file_name()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    names.sort();
+    assert_eq!(names, ["Studio.vws", "assets", "project.json"]);
     fs::write(dir.join("assets/missing.ytd"), b"restored")?;
     p.build(dir, &folder, Default::default())?;
     p.build_zip(dir, &zip, Default::default())?;
@@ -268,5 +272,89 @@ fn incomplete_projects_never_publish_partial_exports() -> Result<()> {
     let original = fs::read(&zip)?;
     assert!(p.build_zip(dir, &zip, Default::default()).is_err());
     assert_eq!(fs::read(zip)?, original);
+    Ok(())
+}
+
+#[test]
+fn archived_resource_roundtrip() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path();
+    let dest = root.join("resource");
+    let mut p = project()?;
+    p.assets.insert("extra.ytd".into());
+    p.save(root)?;
+    let asset = root.join("assets/extra.ytd");
+    fs::write(&asset, "before")?;
+    let progress = Default::default();
+    p.folder_progress(root, &dest, Default::default(), &progress, false)?;
+    fs::write(&asset, "after")?;
+    p.folder_progress(root, &dest, Default::default(), &progress, true)?;
+    vweapons_core::rollback_export(root, &dest, &progress)?;
+    assert_eq!(fs::read(dest.join("stream/extra.ytd"))?, b"before");
+    fs::write(dest.join("stream/extra.ytd"), "manual")?;
+    assert!(vweapons_core::rollback_export(root, &dest, &progress).is_err());
+    assert_eq!(fs::read(dest.join("stream/extra.ytd"))?, b"manual");
+    Ok(())
+}
+
+#[test]
+fn unchanged_legacy_project_gets_non_destructive_launcher() -> Result<()> {
+    let root = tempdir()?;
+    let project = project()?;
+    project.save(root.path())?;
+    let marker = root.path().join("Studio.vws");
+    for retain in [0, 3] {
+        fs::remove_file(&marker)?;
+        assert!(!project.autosave(root.path(), retain)?);
+        assert_eq!(fs::read(&marker)?, b"vWeapons Studio 1\n");
+        fs::write(&marker, "unrelated")?;
+        assert!(!project.autosave(root.path(), retain)?);
+        assert_eq!(fs::read(&marker)?, b"unrelated");
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_and_unchanged_updates_preserve_last_revision() -> Result<()> {
+    let root = tempdir()?;
+    let dir = root.path();
+    let dest = dir.join("pack");
+    let mut p = project()?;
+    p.assets.insert("item.ydr".into());
+    p.save(dir)?;
+    let file = dir.join("assets/item.ydr");
+    let progress = Default::default();
+    let export = |update| p.folder_progress(dir, &dest, Default::default(), &progress, update);
+    fs::write(&file, "one")?;
+    export(false)?;
+    export(true)?;
+    assert!(!dir.join(".export-history").exists());
+    fs::write(&file, "two")?;
+    export(true)?;
+    let history = fs::read_dir(dir.join(".export-history"))?
+        .next()
+        .unwrap()?
+        .path();
+    export(true)?;
+    fs::remove_file(&file)?;
+    assert!(export(true).is_err());
+    assert_eq!(fs::read_dir(&history)?.count(), 1);
+    // Simulate the extra identical revision left by older builds on a failed update.
+    let duplicate = history.join("revision-zzzzzz").join("resource");
+    for entry in walkdir::WalkDir::new(&dest) {
+        let entry = entry?;
+        let target = duplicate.join(entry.path().strip_prefix(&dest)?);
+        if entry.file_type().is_dir() {
+            fs::create_dir_all(target)?;
+        } else {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    fs::create_dir(dest.join("custom"))?;
+    assert!(vweapons_core::rollback_export(dir, &dest, &progress).is_err());
+    assert!(dest.join("custom").is_dir());
+    fs::remove_dir(dest.join("custom"))?;
+    vweapons_core::rollback_export(dir, &dest, &progress)?;
+    assert_eq!(fs::read(dest.join("stream/item.ydr"))?, b"one");
     Ok(())
 }

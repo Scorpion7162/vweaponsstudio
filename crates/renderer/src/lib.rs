@@ -54,6 +54,9 @@ pub struct Options {
     pub pan: [f32; 2],
     pub size: [u32; 2],
     pub preset: usize,
+    pub pick: Option<[f32; 2]>,
+    pub azimuth: u8,
+    pub intensity: u8,
     pub background: usize,
     pub shadows: bool,
     pub aa: bool,
@@ -65,6 +68,9 @@ pub struct Options {
     pub mb: usize,
     pub cpu: bool,
     pub transient: bool,
+    /// Zero-based vertical strip and count, for bounded-memory offscreen rendering.
+    pub strip: Option<[u32; 2]>,
+    pub environment: Option<[[f32; 4]; 9]>,
     pub bgra: bool,
 }
 impl Default for Options {
@@ -79,6 +85,9 @@ impl Default for Options {
             pan: [0.; 2],
             size: [768, 768],
             preset: 0,
+            pick: None,
+            azimuth: 0,
+            intensity: 100,
             background: 0,
             shadows: true,
             aa: true,
@@ -90,12 +99,16 @@ impl Default for Options {
             mb: 512,
             cpu: false,
             transient: false,
+            strip: None,
+            environment: None,
             bgra: false,
         }
     }
 }
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Report {
+    #[serde(default)]
+    pub picked: Option<usize>,
     pub bone_tags: Vec<u16>,
     pub device: String,
     pub vertices: usize,
@@ -116,8 +129,21 @@ struct SceneKey {
     bytes: u64,
     modified: Option<std::time::SystemTime>,
     budget_mb: usize,
+    max_side: usize,
     dictionary: Option<String>,
     library: Option<PathBuf>,
+}
+impl SceneKey {
+    fn load(&self, lod: usize) -> Result<Mesh> {
+        Mesh::load_for_viewport(
+            &self.path,
+            lod,
+            self.budget_mb * 1024 * 1024 / 2,
+            self.dictionary.as_deref(),
+            self.library.as_deref(),
+            self.max_side,
+        )
+    }
 }
 #[derive(Default)]
 pub struct Engine {
@@ -184,6 +210,12 @@ impl Engine {
                 && (0.3..=4.).contains(&o.zoom),
             "Invalid viewer options"
         );
+        if let Some([index, count]) = o.strip {
+            ensure!(
+                index < count && count <= 128 && h * count <= 2160,
+                "Invalid export strip"
+            );
+        }
         let lod = o.lod.unwrap_or(if o.zoom < 0.45 {
             3
         } else if o.zoom < 0.65 {
@@ -204,6 +236,8 @@ impl Engine {
             bytes: source.len(),
             modified: source.modified().ok(),
             budget_mb: o.mb,
+            // Keep the texture tier stable across zoom, viewport resize, playback, and export strips.
+            max_side: if o.mb >= 256 { 4096 } else { 2048 },
             dictionary: o.dictionary.clone(),
             library: o.library.clone(),
         };
@@ -214,16 +248,21 @@ impl Engine {
             if let Some(g) = &mut self.gpu {
                 g.scene = None;
             }
-            let mesh = Mesh::load_with_maps(
-                &key.path,
-                lod,
-                o.mb * 1024 * 1024 / 2,
-                o.dictionary.as_deref(),
-                o.library.as_deref(),
-            )?;
+            let mesh = key.load(lod)?;
             self.scene = Some((key, mesh));
         }
-        let mesh = &self.scene.as_ref().unwrap().1;
+        let (source, mesh) = self.scene.as_mut().unwrap();
+        // After upload only the map names and dimensions are needed for the next draw.
+        // Decode again when switching devices, output formats or falling back to CPU.
+        let released = mesh.textures.values().any(|t| t.pixels.is_empty());
+        let new_gpu = self
+            .gpu
+            .as_ref()
+            .is_none_or(|g| (g.color == wgpu::TextureFormat::Bgra8UnormSrgb) != o.bgra);
+        if released && (o.cpu || new_gpu) {
+            *mesh = source.load(lod)?;
+        }
+
         let mut info = Report {
             bone_tags: mesh.bones.iter().map(|b| b.tag).collect(),
             vertices: mesh.vertices.len(),
@@ -256,9 +295,19 @@ impl Engine {
                 self.gpu.as_mut().unwrap().draw(mesh, o, &mut info)
             }));
             match result {
-                Ok(Ok(readback)) => return Ok((info, readback)),
+                Ok(Ok(readback)) => {
+                    if !released || new_gpu {
+                        for image in mesh.textures.values_mut() {
+                            image.pixels = Vec::new();
+                        }
+                    }
+                    return Ok((info, readback));
+                }
                 other => {
                     self.gpu = None;
+                    if released && !new_gpu {
+                        *mesh = source.load(lod)?;
+                    }
                     info.device = format!(
                         "CPU fallback • {}",
                         match other {

@@ -36,17 +36,21 @@ impl Editor {
         project: &WeaponPackProject,
         files: &std::collections::BTreeMap<String, String>,
     ) -> std::sync::Arc<Vec<SidebarRow>> {
+        let raw_query = self.selection.weapon_filter.trim();
+        if let Some((cached, rows)) = self.render_cache.sidebar.borrow().as_ref()
+            && cached.advanced == self.advanced
+            && cached.collapsed == self.selection.collapsed_weapons
+            && cached.branches == self.selection.collapsed_weapon_nodes
+            && cached.query.eq_ignore_ascii_case(raw_query)
+        {
+            return rows.clone();
+        }
         let key = SidebarKey {
-            query: self.selection.weapon_filter.trim().to_ascii_lowercase(),
+            query: raw_query.to_ascii_lowercase(),
             advanced: self.advanced,
             collapsed: self.selection.collapsed_weapons,
             branches: self.selection.collapsed_weapon_nodes.clone(),
         };
-        if let Some((cached, rows)) = self.render_cache.sidebar.borrow().as_ref()
-            && *cached == key
-        {
-            return rows.clone();
-        }
         let mut items = Vec::new();
         let query = key.query.as_str();
         let mut matching_weapons = 0;
@@ -62,7 +66,7 @@ impl Editor {
                             || entry
                                 .assets
                                 .iter()
-                                .any(|n| n.to_ascii_lowercase().contains(query)))
+                                .any(|n| contains_ascii_ignore_case(n, query)))
                 })
                 .collect();
             matching_weapons += weapons.len();
@@ -243,8 +247,8 @@ impl Editor {
                     .iter()
                     .filter(|(k, v)| {
                         query.is_empty()
-                            || k.to_ascii_lowercase().contains(query)
-                            || v.to_ascii_lowercase().contains(query)
+                            || contains_ascii_ignore_case(k, query)
+                            || contains_ascii_ignore_case(v, query)
                     })
                     .map(|(k, _)| SidebarRow::File(k.clone())),
             );
@@ -254,7 +258,7 @@ impl Editor {
                     project
                         .assets
                         .iter()
-                        .filter(|n| query.is_empty() || n.to_ascii_lowercase().contains(query))
+                        .filter(|n| query.is_empty() || contains_ascii_ignore_case(n, query))
                         .cloned()
                         .map(SidebarRow::Asset),
                 );

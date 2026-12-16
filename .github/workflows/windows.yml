@@ -4,6 +4,8 @@ on:
   push:
     tags: ['v*']
   pull_request:
+  schedule:
+    - cron: '23 2 * * *'
   workflow_dispatch:
 
 permissions:
@@ -12,8 +14,6 @@ permissions:
 jobs:
   build:
     runs-on: windows-2025
-    outputs:
-      asset: ${{ steps.package.outputs.asset }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -35,7 +35,10 @@ jobs:
           $env:VWS_TEST_EXE = (Resolve-Path target/release/vweapons-studio.exe).Path
           cargo +stable test --locked -p vweapons-app -- --ignored --exact windows_ui::editor_smoke --nocapture
       - name: Package and verify version
-        id: package
+        env:
+          VWS_REQUIRE_SIGNING: ${{ github.ref_type == 'tag' && vars.VWS_REQUIRE_SIGNING || 'false' }}
+          VWS_PFX: ${{ github.ref_type == 'tag' && secrets.VWS_PFX || '' }}
+          VWS_PASSWORD: ${{ github.ref_type == 'tag' && secrets.VWS_PASSWORD || '' }}
         shell: pwsh
         run: |
           $exe = 'target/release/vweapons-studio.exe'
@@ -47,21 +50,22 @@ jobs:
           }
           $check = Start-Process -FilePath (Resolve-Path $exe) -ArgumentList "--check-windows" -Wait -PassThru
           if ($check.ExitCode -ne 0) { throw "Windows startup check failed: $($check.ExitCode)" }
-          $asset = "vweapons-studio-v$version-windows-x64.exe"
-          New-Item -ItemType Directory -Path dist | Out-Null
-          Copy-Item -LiteralPath $exe -Destination "dist/$asset"
-          $hash = (Get-FileHash -LiteralPath "dist/$asset" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $asset" | Set-Content -LiteralPath dist/SHA256SUMS.txt -Encoding ascii
-          "asset=$asset" >> $env:GITHUB_OUTPUT
+          ./scripts/package.ps1 -Version $version
+      - name: Test installation and upgrade
+        run: ./scripts/test-install.ps1 -WithBaseline
       - uses: actions/upload-artifact@v4
         with:
           name: vweapons-studio-windows-x64
           path: dist/
           if-no-files-found: error
 
+  macos:
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/macos.yml
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -70,13 +74,19 @@ jobs:
         with:
           name: vweapons-studio-windows-x64
           path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: vweapons-studio-macos-*
+          path: dist
+          merge-multiple: true
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          ASSET: ${{ needs.build.outputs.asset }}
         run: |
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release already published"
           else
-            gh release create "$GITHUB_REF_NAME" "dist/$ASSET" dist/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+            (cd dist && sha256sum *.dmg >> SHA256SUMS.txt)
+            printf '%s\n' 'On Windows, choose the setup executable for shortcuts and project integration, or the standalone executable for portable use.' '' 'On macOS, choose arm64 for Apple Silicon or x86_64 for Intel. The application is ad hoc signed and has not been notarized.' > install.md
+            gh release create "$GITHUB_REF_NAME" dist/*.exe dist/*.dmg dist/SHA256SUMS.txt --notes-file install.md --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
           fi

@@ -308,44 +308,82 @@ fn merge(target: &mut Node, incoming: Node, path: &str) -> Result<()> {
         target.attributes == incoming.attributes && target.text == incoming.text,
         "Two metadata files define different values for {path}. Review the matching entries before exporting."
     );
+    let named_mode = matches!(
+        path,
+        "/MovementModes" | "/MovementModes/Item/MovementModes" | "/MovementModeUnholsterData"
+    );
+    let use_index = target.children.len() + incoming.children.len() > 16;
+    let mut tag_index = std::collections::HashMap::<String, usize>::new();
+    let mut key_index = std::collections::HashMap::<String, usize>::new();
+    let mut name_index = std::collections::HashMap::<String, usize>::new();
+    if use_index {
+        for (idx, node) in target.children.iter().enumerate() {
+            if node.tag != "Item" {
+                tag_index.entry(node.tag.clone()).or_insert(idx);
+            } else if let Some(key) = node.attr("key") {
+                key_index.entry(key.to_owned()).or_insert(idx);
+            } else if named_mode {
+                let name = node.field("Name");
+                if !name.is_empty() {
+                    name_index.entry(name.to_owned()).or_insert(idx);
+                }
+            }
+        }
+    }
     for child in incoming.children {
         let child_path = format!("{path}/{}", child.tag);
-        let existing = target.children.iter_mut().find(|node| {
-            if node.tag != child.tag {
-                return false;
-            }
-            if node.tag != "Item" {
-                return true;
-            }
-            if let Some(key) = child.attr("key") {
-                return node.attr("key") == Some(key);
-            }
-            if matches!(
-                path,
-                "/MovementModes"
-                    | "/MovementModes/Item/MovementModes"
-                    | "/MovementModeUnholsterData"
-            ) {
-                let name = child.field("Name");
-                return !name.is_empty() && node.field("Name") == name;
-            }
-            matches!(path, "/SlotNavigateOrder" | "/SlotBestOrder" | "/Infos")
-                && child.attributes.is_empty()
-                && node.attributes.is_empty()
-                && !child.children.is_empty()
-                && !node.children.is_empty()
-                && child
-                    .children
-                    .iter()
-                    .all(|field| matches!(field.tag.as_str(), "Infos" | "WeaponSlots"))
-                && node
-                    .children
-                    .iter()
-                    .all(|field| matches!(field.tag.as_str(), "Infos" | "WeaponSlots"))
-        });
-        if let Some(existing) = existing {
-            merge(existing, child, &child_path)?;
+        let existing_idx = if use_index && child.tag != "Item" {
+            tag_index.get(&child.tag).copied()
+        } else if use_index && let Some(key) = child.attr("key") {
+            key_index.get(key).copied()
+        } else if use_index && named_mode && !child.field("Name").is_empty() {
+            name_index.get(child.field("Name")).copied()
+        } else {
+            target.children.iter().position(|node| {
+                if node.tag != child.tag {
+                    return false;
+                }
+                if node.tag != "Item" {
+                    return true;
+                }
+                if let Some(key) = child.attr("key") {
+                    return node.attr("key") == Some(key);
+                }
+                if named_mode {
+                    let name = child.field("Name");
+                    return !name.is_empty() && node.field("Name") == name;
+                }
+                matches!(path, "/SlotNavigateOrder" | "/SlotBestOrder" | "/Infos")
+                    && child.attributes.is_empty()
+                    && node.attributes.is_empty()
+                    && !child.children.is_empty()
+                    && !node.children.is_empty()
+                    && child
+                        .children
+                        .iter()
+                        .all(|field| matches!(field.tag.as_str(), "Infos" | "WeaponSlots"))
+                    && node
+                        .children
+                        .iter()
+                        .all(|field| matches!(field.tag.as_str(), "Infos" | "WeaponSlots"))
+            })
+        };
+        if let Some(idx) = existing_idx {
+            merge(&mut target.children[idx], child, &child_path)?;
         } else if !target.children.contains(&child) {
+            let new_idx = target.children.len();
+            if use_index {
+                if child.tag != "Item" {
+                    tag_index.entry(child.tag.clone()).or_insert(new_idx);
+                } else if let Some(key) = child.attr("key") {
+                    key_index.entry(key.to_owned()).or_insert(new_idx);
+                } else if named_mode {
+                    let name = child.field("Name");
+                    if !name.is_empty() {
+                        name_index.entry(name.to_owned()).or_insert(new_idx);
+                    }
+                }
+            }
             target.children.push(child);
         }
     }
@@ -757,6 +795,7 @@ impl WeaponPackProject {
             .map(|(stem, _)| stem.to_ascii_lowercase())
             .collect();
         let mut warnings = Vec::new();
+        let mut ydr_checks = Vec::new();
         for asset in &self.assets {
             if let Some((stem, extension)) = asset.rsplit_once('.')
                 && extension.eq_ignore_ascii_case("ydr")
@@ -768,17 +807,25 @@ impl WeaponPackProject {
                     warnings.push(format!("Invalid model filename {asset}."));
                     continue;
                 }
-                match crate::ydr::has_embedded_textures(&folder.join("assets").join(asset)) {
-                        Ok(true) => {}
-                        Ok(false) => warnings.push(format!(
-                            "The model {asset} has no matching external texture ({stem}.ytd) or embedded texture dictionary."
-                        )),
-                        Err(error) => warnings.push(format!(
-                            "Could not check embedded textures in {asset}: {error}."
-                        )),
-                    }
+                ydr_checks.push((asset.as_str(), stem));
             }
         }
+        use rayon::prelude::*;
+        let ydr_warnings: Vec<String> = ydr_checks
+            .par_iter()
+            .filter_map(|&(asset, stem)| {
+                match crate::ydr::has_embedded_textures(&folder.join("assets").join(asset)) {
+                    Ok(true) => None,
+                    Ok(false) => Some(format!(
+                        "The model {asset} has no matching external texture ({stem}.ytd) or embedded texture dictionary."
+                    )),
+                    Err(error) => Some(format!(
+                        "Could not check embedded textures in {asset}: {error}."
+                    )),
+                }
+            })
+            .collect();
+        warnings.extend(ydr_warnings);
         for component in &self.components {
             let bone = component.info.field("WeaponAttachBone");
             if !bone.is_empty()

@@ -543,6 +543,12 @@ fn step(e: &mut Editor, root: &Path, i: usize) -> Result<()> {
     match i {
         0 => {
             ensure!(count == 1);
+            e.open_commands()?;
+            e.tools.query = "settings".into();
+            e.run_first()?;
+            ensure!(e.dialogs.settings_open && !e.tools.palette);
+            e.dialogs.settings_open = false;
+            ensure!(root.join("project/Studio.vws").is_file());
             let saved = WeaponPackProject::load(&root.join("project"))?;
             ensure!(
                 saved.weapons[0]
@@ -691,6 +697,7 @@ fn step(e: &mut Editor, root: &Path, i: usize) -> Result<()> {
         23 => {
             ensure!(e.textures.texture_entries.len() == 1);
             e.textures.texture_reduction = "50".into();
+            ensure!(super::visual::thumbnail(&root.join("project")).is_some());
             e.preview_asset("sample.ytd".into(), Some(0))?;
         }
         24 => {

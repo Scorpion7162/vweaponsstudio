@@ -767,6 +767,8 @@ impl Editor {
         let o = &v.options;
         let info = &v.report;
         let expanded = v.expanded;
+        let bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
+        let measured = bounds.clone();
         let mut canvas = div()
             .id("model-canvas")
             .relative()
@@ -774,10 +776,32 @@ impl Editor {
             .bg(rgb(0x191d23))
             .when(expanded, |d| d.flex_1().min_w_0().h_full())
             .when(!expanded, |d| d.w_full().h(px(294.)).flex_shrink_0())
+            .flex()
+            .when_some(self.tools.pinned.clone(), |d, pin| {
+                d.child(
+                    img(pin)
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .object_fit(ObjectFit::Contain),
+                )
+            })
             .child(
-                img(v.frame.clone())
-                    .size_full()
-                    .object_fit(ObjectFit::Contain),
+                div()
+                    .flex_1()
+                    .relative()
+                    .min_w_0()
+                    .h_full()
+                    .child(
+                        img(v.frame.clone())
+                            .size_full()
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .child(
+                        gpui::canvas(|_, _, _| (), move |b, _, _, _| measured.set(b))
+                            .absolute()
+                            .inset_0(),
+                    ),
             )
             .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
                 cx.stop_propagation();
@@ -810,7 +834,26 @@ impl Editor {
                 }
                 this.redraw(cx);
             }));
-        for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+        canvas = canvas.on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(move |e, event: &MouseDownEvent, _, cx| {
+                if let Some(v) = e.viewer() {
+                    let b = bounds.get();
+                    let [w, h] = v.report.size.map(|n| n as f32);
+                    let scale = (f32::from(b.size.width) / w).min(f32::from(b.size.height) / h);
+                    let pos = event.position - b.center();
+                    let point = [
+                        2. * f32::from(pos.x) / (w * scale),
+                        -2. * f32::from(pos.y) / (h * scale),
+                    ];
+                    if point.iter().all(|n| n.abs() <= 1.) && !v.report.device.starts_with("CPU") {
+                        v.options.pick = Some(point);
+                        e.redraw(cx);
+                    }
+                }
+            }),
+        );
+        for button in [MouseButton::Left, MouseButton::Right] {
             canvas = canvas.on_mouse_down(
                 button,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -908,13 +951,59 @@ impl Editor {
                         )),
                     ),
             )
-            .child(
-                div()
-                    .text_color(muted)
-                    .text_size(px(11.))
-                    .pb_3()
-                    .child("Drag to orbit · Right drag to pan · Scroll to zoom"),
-            );
+            .child(div().text_color(muted).text_size(px(11.)).pb_3().child(
+                "Drag to orbit · Right drag to pan · Scroll to zoom · Middle click to inspect mesh",
+            ));
+        tools = tools.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .child(control("camera-store", "Save camera").on_click(cx.listener(
+                    |e, _, _, cx| {
+                        if let Some(v) = e.viewer() {
+                            let o = &v.options;
+                            let camera = [o.yaw, o.pitch, o.zoom, o.pan[0], o.pan[1]];
+                            let mut p = e.preferences.clone();
+                            p.camera = Some(camera);
+                            let r = e.apply_preferences(p);
+                            e.report(r, cx);
+                        }
+                    },
+                )))
+                .when_some(self.preferences.camera, |d, [yaw, pitch, zoom, x, y]| {
+                    d.child(
+                        control("camera-restore", "Recall camera").on_click(cx.listener(
+                            move |e, _, _, cx| {
+                                if let Some(v) = e.viewer() {
+                                    let o = &mut v.options;
+                                    o.yaw = yaw;
+                                    o.pitch = pitch;
+                                    o.zoom = zoom;
+                                    o.pan = [x, y];
+                                    e.redraw(cx);
+                                }
+                            },
+                        )),
+                    )
+                })
+                .child(
+                    control(
+                        "pin-frame",
+                        if self.tools.pinned.is_some() {
+                            "Clear comparison"
+                        } else {
+                            "Pin comparison"
+                        },
+                    )
+                    .on_click(cx.listener(|e, _, _, cx| {
+                        if e.tools.pinned.take().is_none() {
+                            e.tools.pinned = e.viewer().map(|v| v.frame.clone());
+                        }
+                        cx.notify();
+                    })),
+                ),
+        );
         let cpu = info.device.starts_with("CPU");
         let toggle = |on| if on { "On" } else { "Off" }.to_string();
         for (panel, title, glyph, summary) in [
@@ -1004,14 +1093,31 @@ impl Editor {
                     (
                         3,
                         "Background",
-                        ["Slate", "Grey", "White", "Black"][o.background].to_string(),
+                        ["Slate", "Grey", "White", "Black", "Transparent"][o.background]
+                            .to_string(),
                     ),
                     (
                         4,
                         "Channel",
-                        ["Lit", "RGB", "Alpha", "Normal map", "Specular map"][o.channel as usize]
+                        [
+                            "Lit",
+                            "RGB",
+                            "Alpha",
+                            "Normal map",
+                            "Specular map",
+                            "Surface normals",
+                            "UV checker",
+                            "Direct light",
+                            "Indirect light",
+                        ][o.channel as usize]
                             .to_string(),
                     ),
+                    (
+                        11,
+                        "Light direction",
+                        format!("{}°", u16::from(o.azimuth) * 45),
+                    ),
+                    (12, "Light intensity", format!("{}%", o.intensity)),
                     (6, "Wireframe", toggle(o.wire)),
                     (7, "Shadows", toggle(o.shadows)),
                 ],
@@ -1067,13 +1173,21 @@ impl Editor {
                                     v.detail = None;
                                 }
                                 2 => o.preset = (o.preset + 1) % 3,
-                                3 => o.background = (o.background + 1) % 4,
-                                4 => o.channel = (o.channel + 1) % 5,
+                                3 => o.background = (o.background + 1) % 5,
+                                4 => o.channel = (o.channel + 1) % 9,
                                 5 => o.mb = if o.mb == 1024 { 128 } else { o.mb * 2 },
                                 6 => o.wire = !o.wire,
                                 7 => o.shadows = !o.shadows,
                                 8 => o.aa = !o.aa,
                                 9 => o.highlight = !o.highlight,
+                                11 => o.azimuth = (o.azimuth + 1) % 8,
+                                12 => {
+                                    o.intensity = if o.intensity >= 200 {
+                                        0
+                                    } else {
+                                        o.intensity + 25
+                                    }
+                                }
                                 _ => {
                                     o.cpu = !o.cpu;
                                     v.playing = false;
@@ -1085,6 +1199,24 @@ impl Editor {
                 );
             }
             match panel {
+                Appearance if !cpu => {
+                    tools = tools
+                        .child(Self::action(
+                            "Load HDR panorama…",
+                            Self::load_environment,
+                            cx,
+                        ))
+                        .when(o.environment.is_some(), |d| {
+                            d.child(control("clear-hdr", "Clear HDR lighting").on_click(
+                                cx.listener(|e, _, _, cx| {
+                                    if let Some(v) = e.viewer() {
+                                        v.options.environment = None;
+                                        e.redraw(cx);
+                                    }
+                                }),
+                            ))
+                        });
+                }
                 Appearance if cpu => {
                     tools = tools.child("GPU effects are unavailable in CPU mode.")
                 }

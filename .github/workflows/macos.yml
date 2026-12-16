@@ -3,6 +3,7 @@ name: macOS build
 on:
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -59,8 +60,17 @@ jobs:
           codesign --force --sign - "$app"
           codesign --verify --strict "$app"
           ditto -c -k --keepParent "$app" "dist/vweapons-studio-v$version-macos-$ARCH.zip"
+          dmg="dist/vweapons-studio-v$version-macos-$ARCH.dmg"
+          mkdir image
+          ditto "$app" "image/vWeapons Studio.app"
+          ln -s /Applications image/Applications
+          hdiutil create -volname "vWeapons Studio" -srcfolder image -format UDZO "$dmg"
+          hdiutil verify "$dmg"
+          bash scripts/test-macos.sh "$dmg" "$version"
       - uses: actions/upload-artifact@v4
         with:
           name: vweapons-studio-macos-${{ matrix.arch }}
-          path: dist/*.zip
+          path: |
+            dist/*.zip
+            dist/*.dmg
           if-no-files-found: error

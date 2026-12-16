@@ -90,10 +90,14 @@ impl WeaponPackProject {
             }
         }
         let progress = ExportProgress::default();
+        use rayon::prelude::*;
         for names in groups.values().filter(|v| v.len() > 1) {
+            let hashed: Result<Vec<(&str, [u8; 32])>> = names
+                .par_iter()
+                .map(|&name| Ok((name, progress.hash(&folder.join("assets").join(name))?)))
+                .collect();
             let mut seen = BTreeMap::new();
-            for &name in names {
-                let hash = progress.hash(&folder.join("assets").join(name))?;
+            for (name, hash) in hashed? {
                 if let Some(first) = seen.insert(hash, name) {
                     result
                         .issues
@@ -126,50 +130,7 @@ impl WeaponPackProject {
         let marker = ".vws-export.json";
         let mut previous = BTreeMap::<String, [u8; 32]>::new();
         if update {
-            ensure!(
-                dest.is_dir() && !dest.is_symlink(),
-                "Choose a managed export folder"
-            );
-            let record = dest.join(marker);
-            ensure!(!record.is_symlink(), "Invalid export record");
-            previous = serde_json::from_slice(
-                &crate::read_document(&record)
-                    .context("Only folders created with managed export can be updated")?,
-            )?;
-            ensure!(
-                previous.contains_key("fxmanifest.lua"),
-                "Invalid export record"
-            );
-            let mut verified = 0;
-            for entry in walkdir::WalkDir::new(dest).min_depth(1) {
-                progress.check()?;
-                let entry = entry?;
-                ensure!(
-                    !entry.file_type().is_symlink(),
-                    "Linked files cannot be updated"
-                );
-                if entry.file_type().is_dir() {
-                    continue;
-                }
-                let key = entry
-                    .path()
-                    .strip_prefix(dest)?
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                if key != marker {
-                    ensure!(
-                        previous.get(&key) == Some(&progress.hash(entry.path())?),
-                        "External changes in {key}. Export a new folder to preserve them"
-                    );
-                    verified += 1;
-                }
-            }
-            // Walking the destination alone cannot spot deleted files. Compare counts
-            // after validating each path, without following paths from the record.
-            ensure!(
-                verified == previous.len(),
-                "Files were removed from this export. Export a new folder to preserve external changes"
-            );
+            previous = verify_managed(dest, progress)?;
         }
         let stage = tempfile::tempdir_in(parent)?;
         fs::create_dir(stage.path().join("stream"))?;
@@ -188,9 +149,14 @@ impl WeaponPackProject {
                 fs::create_dir_all(path.parent().context("Missing output directory")?)?;
             }
             let digest = if let Some(src) = src {
-                if let Some(old) = previous.get(&key)
+                let dest_path = dest.join(&key);
+                let same_size = previous.contains_key(&key)
+                    && fs::metadata(src).ok().map(|m| m.len())
+                        == fs::metadata(&dest_path).ok().map(|m| m.len());
+                if same_size
+                    && let Some(old) = previous.get(&key)
                     && progress.hash(src)? == *old
-                    && fs::hard_link(dest.join(&key), &path).is_ok()
+                    && fs::hard_link(&dest_path, &path).is_ok()
                 {
                     *old
                 } else {
@@ -226,10 +192,14 @@ impl WeaponPackProject {
                 Some(&folder.join("assets").join(asset)),
             )?;
         }
+        if update && previous == record {
+            progress.check()?;
+            return Ok(guide);
+        }
         fs::write(stage.path().join(marker), serde_json::to_vec(&record)?)?;
         progress.check()?;
         if update {
-            replace_directory(parent, stage.path(), dest)?;
+            publish_revision(folder, parent, stage.path(), dest, &previous, progress)?;
         } else {
             publish(stage.path(), dest)?;
         }
@@ -237,6 +207,189 @@ impl WeaponPackProject {
     }
 }
 
+fn verify_managed(dest: &Path, progress: &ExportProgress) -> Result<BTreeMap<String, [u8; 32]>> {
+    let marker = ".vws-export.json";
+    ensure!(
+        dest.is_dir() && !dest.is_symlink(),
+        "Choose a managed export folder"
+    );
+    let record = dest.join(marker);
+    ensure!(!record.is_symlink(), "Invalid export record");
+    let previous: BTreeMap<String, [u8; 32]> = serde_json::from_slice(
+        &crate::read_document(&record)
+            .context("Only folders created with managed export can be updated")?,
+    )?;
+    ensure!(
+        previous.contains_key("fxmanifest.lua"),
+        "Invalid export record"
+    );
+    let mut directories = std::collections::BTreeSet::from(["stream", "meta"]);
+    for key in previous.keys() {
+        for (index, _) in key.match_indices('/') {
+            directories.insert(&key[..index]);
+        }
+    }
+    let mut to_verify = Vec::with_capacity(previous.len());
+    for entry in walkdir::WalkDir::new(dest).min_depth(1) {
+        progress.check()?;
+        let entry = entry?;
+        ensure!(
+            !entry.file_type().is_symlink(),
+            "Linked files cannot be updated"
+        );
+        let key = entry
+            .path()
+            .strip_prefix(dest)?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if entry.file_type().is_dir() {
+            ensure!(
+                directories.contains(key.as_str()),
+                "Unmanaged directory {key}. Export a new folder to preserve it"
+            );
+            continue;
+        }
+        ensure!(
+            entry.file_type().is_file(),
+            "Unsupported resource entry {key}"
+        );
+        if key != marker {
+            let expected_hash = previous.get(&key).with_context(|| {
+                format!("External changes in {key}. Export a new folder to preserve them")
+            })?;
+            to_verify.push((key, entry.into_path(), *expected_hash));
+        }
+    }
+    // Walking the destination alone cannot spot deleted files. Compare counts
+    // after validating each path, without following paths from the record.
+    ensure!(
+        to_verify.len() == previous.len(),
+        "Files were removed from this export. Export a new folder to preserve external changes"
+    );
+    use rayon::prelude::*;
+    to_verify.par_iter().try_for_each(|(key, path, expected)| {
+        ensure!(
+            progress.hash(path)? == *expected,
+            "External changes in {key}. Export a new folder to preserve them"
+        );
+        Ok(())
+    })?;
+
+    Ok(previous)
+}
+type Record = BTreeMap<String, [u8; 32]>;
+fn copy_managed(
+    from: &Path,
+    to: &Path,
+    expected: &Record,
+    progress: &ExportProgress,
+) -> Result<()> {
+    let marker = ".vws-export.json";
+    let mut copied = 0usize;
+    let mut saw_marker = false;
+    for item in walkdir::WalkDir::new(from).min_depth(1) {
+        progress.check()?;
+        let item = item?;
+        let rel = item.path().strip_prefix(from)?;
+        let dest = to.join(rel);
+        ensure!(!item.file_type().is_symlink(), "Linked file in resource");
+        if item.file_type().is_dir() {
+            fs::create_dir(dest)?;
+        } else {
+            ensure!(item.file_type().is_file(), "Unsupported resource entry");
+            let key = rel.to_string_lossy().replace('\\', "/");
+            if key == marker {
+                progress.copy(fs::File::open(item.path())?, fs::File::create_new(&dest)?)?;
+                let copied_record: Record = serde_json::from_slice(&crate::read_document(&dest)?)?;
+                ensure!(&copied_record == expected, "Export changed while copying");
+                saw_marker = true;
+            } else {
+                let mut hash = Sha256::new();
+                progress.transfer(
+                    fs::File::open(item.path())?,
+                    fs::File::create_new(dest)?,
+                    Some(&mut hash),
+                )?;
+                let digest: [u8; 32] = hash.finalize().into();
+                ensure!(
+                    expected.get(&key) == Some(&digest),
+                    "Export changed while copying"
+                );
+                copied += 1;
+            }
+        }
+    }
+    ensure!(
+        saw_marker && copied == expected.len(),
+        "Export changed while copying"
+    );
+    Ok(())
+}
+fn history_path(folder: &Path, dest: &Path) -> Result<std::path::PathBuf> {
+    let key = Sha256::digest(dest.canonicalize()?.as_os_str().as_encoded_bytes());
+    Ok(folder.join(".export-history").join(format!("{key:x}")))
+}
+fn publish_revision(
+    folder: &Path,
+    parent: &Path,
+    stage: &Path,
+    dest: &Path,
+    previous: &Record,
+    progress: &ExportProgress,
+) -> Result<()> {
+    let history = history_path(folder, dest)?;
+    ensure!(
+        !folder.canonicalize()?.starts_with(dest.canonicalize()?),
+        "Cannot archive a resource containing the project"
+    );
+    fs::create_dir_all(&history)?;
+    ensure!(
+        !history.canonicalize()?.starts_with(dest.canonicalize()?),
+        "Unsafe archive location"
+    );
+    let tmp = tempfile::Builder::new()
+        .prefix("revision-")
+        .tempdir_in(history)?;
+    let saved = tmp.path().join("resource");
+    fs::create_dir(&saved)?;
+    copy_managed(dest, &saved, previous, progress)?;
+    // A shared file can change during staging. Recheck before replacing any user files.
+    ensure!(
+        &verify_managed(dest, progress)? == previous,
+        "Resource changed during export"
+    );
+    progress.check()?;
+    replace_directory(parent, stage, dest)?;
+    let _ = tmp.keep();
+    Ok(())
+}
+pub fn rollback_export(folder: &Path, dest: &Path, progress: &ExportProgress) -> Result<()> {
+    let history = history_path(folder, dest)?;
+    let mut sources = vec![];
+    for entry in fs::read_dir(&history).context("No previous export found")? {
+        let e = entry?;
+        if e.file_type()?.is_dir()
+            && e.file_name().to_string_lossy().starts_with("revision-")
+            && e.path().join("resource/.vws-export.json").is_file()
+        {
+            sources.push((e.metadata()?.modified()?, e.path().join("resource")));
+        }
+    }
+    let current = verify_managed(dest, progress)?;
+    sources.sort_unstable();
+    let parent = dest.parent().context("Missing resource parent")?;
+    for (_, source) in sources.into_iter().rev() {
+        let prior = verify_managed(&source, progress)?;
+        // Older builds could leave duplicate revisions after a failed or unchanged update.
+        if prior == current {
+            continue;
+        }
+        let stage = tempfile::tempdir_in(parent)?;
+        copy_managed(&source, stage.path(), &prior, progress)?;
+        return publish_revision(folder, parent, stage.path(), dest, &current, progress);
+    }
+    anyhow::bail!("No different previous export found")
+}
 // Windows briefly denies directory renames while indexers hold newly written files.
 fn publish(from: &Path, to: &Path) -> Result<()> {
     for attempt in 0..=5 {

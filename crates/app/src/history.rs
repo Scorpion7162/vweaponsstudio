@@ -158,6 +158,64 @@ impl Editor {
             },
         )
     }
+    pub fn snapshot_file(&mut self) -> Result<()> {
+        let (root, project) = self.project.as_ref().context("Open a project first")?;
+        let backups = root.join(".backups");
+        let project = project.clone();
+        self.pick(
+            move || {
+                rfd::FileDialog::new()
+                    .set_directory(backups)
+                    .set_title("Save metadata snapshot")
+                    .add_filter("Snapshot", &["json"])
+                    .save_file()
+            },
+            move |e, path| {
+                e.job = Some(Box::new(move || {
+                    let mut temp = tempfile::NamedTempFile::new_in(
+                        path.parent().context("Invalid destination")?,
+                    )?;
+                    serde_json::to_writer(&mut temp, &*project)?;
+                    temp.persist_noclobber(&path)
+                        .context("Choose a new snapshot filename")?;
+                    Ok(JobResult::DialogCompleted(Box::new(|e| {
+                        e.status = "Snapshot saved".into();
+                        Ok(())
+                    })))
+                }));
+                Ok(())
+            },
+        )
+    }
+    pub fn compare_file(&mut self) -> Result<()> {
+        let (_, project) = self.project.as_ref().context("Open a project first")?;
+        let project = project.clone();
+        self.pick(
+            || {
+                rfd::FileDialog::new()
+                    .set_title("Compare project or snapshot")
+                    .add_filter("Project metadata", &["json"])
+                    .pick_file()
+            },
+            move |e, path| {
+                e.job = Some(Box::new(move || {
+                    let old = WeaponPackProject::load_manifest(&path)?;
+                    let mut lines = vec![];
+                    diff(
+                        "",
+                        &serde_json::to_value(old)?,
+                        &serde_json::to_value(&*project)?,
+                        &mut lines,
+                    );
+                    if lines.is_empty() {
+                        lines.push("No metadata differences.".into());
+                    }
+                    Ok(JobResult::Changes(lines.join("\n")))
+                }));
+                Ok(())
+            },
+        )
+    }
     pub fn compare(&mut self) -> Result<()> {
         let (_, project) = self.project.as_ref().context("Open a project first")?;
         let baseline = self.history.saved.clone().context("No saved revision")?;

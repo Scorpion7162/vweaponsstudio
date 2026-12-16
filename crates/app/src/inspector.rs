@@ -393,23 +393,26 @@ impl Editor {
                 .enumerate()
                 .find(|(_, child)| child.tag == "Components")
             {
+                let bone = point.field("AttachBone");
+                let bone_components: Vec<&str> = project
+                    .components
+                    .iter()
+                    .filter(|replacement| {
+                        replacement
+                            .info
+                            .field("WeaponAttachBone")
+                            .eq_ignore_ascii_case(bone)
+                    })
+                    .map(|replacement| replacement.info.field("Name"))
+                    .filter(|candidate| !candidate.is_empty())
+                    .collect();
                 for (component_index, component) in entries.children.iter().enumerate() {
                     let name = component.field("Name");
                     let attachment_key = (point_index, component_index);
-                    let bone = point.field("AttachBone");
-                    let compatible: Vec<_> = project
-                        .components
+                    let compatible: Vec<_> = bone_components
                         .iter()
-                        .filter(|replacement| {
-                            replacement
-                                .info
-                                .field("WeaponAttachBone")
-                                .eq_ignore_ascii_case(bone)
-                        })
-                        .map(|replacement| replacement.info.field("Name"))
-                        .filter(|candidate| {
-                            !candidate.is_empty() && !candidate.eq_ignore_ascii_case(name)
-                        })
+                        .copied()
+                        .filter(|candidate| !candidate.eq_ignore_ascii_case(name))
                         .collect();
                     let name_index = component
                         .children

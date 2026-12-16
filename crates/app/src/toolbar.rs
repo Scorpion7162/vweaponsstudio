@@ -163,7 +163,9 @@ impl Editor {
             Menu::Edit => div()
                 .child(Self::action("Undo", |e| e.undo(false), cx))
                 .child(Self::action("Redo", |e| e.undo(true), cx))
-                .child(Self::action("Compare with saved", Self::compare, cx))
+                .child(Self::action("Save snapshot…",Self::snapshot_file,cx))
+.child(Self::action("Compare with file…",Self::compare_file,cx))
+.child(Self::action("Compare with saved", Self::compare, cx))
                 .child(Self::action("Restore backup…", Self::restore_backup, cx))
                 .child(
                     control("focus-filter", format!("Search project   {SHORTCUT_KEY}+F")).on_click(
@@ -196,7 +198,8 @@ impl Editor {
                 ))
                 .child(self.updates.message.clone())
                 .child(control("check-updates","Check for updates").on_click(cx.listener(|this,_,_,cx|this.check_updates(cx,true))))
-                .child(Self::action("Open diagnostics folder",|e|{
+                .child(Self::action("Commands · Ctrl+K",Self::open_commands,cx))
+.child(Self::action("Open diagnostics folder",|e|{
                     let path=diagnostics::startup_log_path();
                     e.status=display_path(&path);
                     Self::open_folder(path.parent().context("Missing diagnostics folder")?)

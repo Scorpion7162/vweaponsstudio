@@ -1,7 +1,7 @@
 mod preview;
 pub use preview::{Bone, Material, Mesh, Part, PixelsPreview};
 mod export;
-pub use export::{ExportProgress, ExportSummary};
+pub use export::{ExportProgress, ExportSummary, rollback_export};
 mod builder;
 mod resource;
 mod textures;
@@ -203,6 +203,7 @@ impl WeaponPackProject {
                 current.read_exact(existing).is_ok() && existing == chunk
             });
             if unchanged {
+                Self::ensure_launcher(folder);
                 return Ok(false);
             }
         }
@@ -210,6 +211,7 @@ impl WeaponPackProject {
         if retain > 0 && manifest.is_file() {
             let old = read_document(&manifest)?;
             if old == bytes {
+                Self::ensure_launcher(folder);
                 return Ok(false);
             }
             let backups = folder.join(".backups");
@@ -223,9 +225,21 @@ impl WeaponPackProject {
             atomic_write(&backups.join("project-1.json"), &old)?;
         }
         atomic_write(&manifest, &bytes)?;
+        Self::ensure_launcher(folder);
         Ok(true)
     }
 
+    fn ensure_launcher(folder: &Path) {
+        // A pointer-free launcher. Older projects gain one on their next save.
+        let launcher = folder.join("Studio.vws");
+        if let Ok(mut file) = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(launcher)
+        {
+            let _ = std::io::Write::write_all(&mut file, b"vWeapons Studio 1\n");
+        }
+    }
     pub fn replace_asset(&self, folder: &Path, target: &str, source: &Path) -> Result<()> {
         asset_name(target)?;
         ensure!(self.assets.contains(target), "Asset is not in this project");
@@ -255,19 +269,26 @@ impl WeaponPackProject {
         let assets = folder.join("assets");
         fs::create_dir_all(&assets)?;
         let destination = assets.join(name);
-        let existing = fs::read_dir(&assets)?
-            .filter_map(|entry| entry.ok())
-            .find(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(name)
-            });
-        if let Some(existing) = existing {
+        if let Some(tracked) = self.assets.iter().find(|a| a.eq_ignore_ascii_case(name)) {
             ensure!(
-                existing.file_name() == name && same_file_contents(&existing.path(), source)?,
+                tracked == name && same_file_contents(&assets.join(tracked), source)?,
                 "Conflicting asset {name}"
             );
+        } else if destination.try_exists()? {
+            let existing = fs::read_dir(&assets)?
+                .filter_map(|entry| entry.ok())
+                .find(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(name)
+                });
+            if let Some(existing) = existing {
+                ensure!(
+                    existing.file_name() == name && same_file_contents(&existing.path(), source)?,
+                    "Conflicting asset {name}"
+                );
+            }
         } else {
             let mut staged = tempfile::NamedTempFile::new_in(&assets)?;
             std::io::copy(&mut fs::File::open(source)?, &mut staged)?;

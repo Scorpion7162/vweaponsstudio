@@ -5891,6 +5891,7 @@ dependencies = [
  "flate2",
  "gpui",
  "image",
+ "png 0.18.1",
  "raw-window-handle",
  "rfd",
  "semver",

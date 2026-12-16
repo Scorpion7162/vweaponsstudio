@@ -23,6 +23,8 @@ pub struct Viewer {
     pub clips: Vec<Vec<vweapons_renderer::Pose>>,
     pub clip: usize,
     pub playing: bool,
+    scale: f32,
+    average_ms: f32,
     pub tick: bool,
     pub paused: std::time::Duration,
     pub start: std::time::Instant,
@@ -201,6 +203,7 @@ impl Editor {
             } else {
                 let path = project.drawable_path(&folder, &name)?;
                 let options = Options {
+                    size: [384, 384],
                     bgra: true,
                     dictionary: project.preview_dictionary(&name),
                     library: texture_cache().filter(|d| d.is_dir()),
@@ -213,6 +216,7 @@ impl Editor {
                         vweapons_renderer::Session::with_executable(exe.into());
                 }
                 let (report, img) = render(&backend, path.clone(), options.clone())?;
+                let _ = save_thumbnail(&folder, &img);
                 Visual::Model(Box::new(Viewer {
                     path,
                     options,
@@ -223,6 +227,8 @@ impl Editor {
                     clips: vec![],
                     clip: 0,
                     playing: false,
+                    scale: 1.,
+                    average_ms: 16.,
                     tick: false,
                     paused: Default::default(),
                     start: std::time::Instant::now(),
@@ -256,6 +262,8 @@ impl Editor {
         let identity = backend.clone();
         let path = v.path.clone();
         let opts = v.options.clone();
+        let picking = v.options.pick.take().is_some();
+        let started = std::time::Instant::now();
         let task = cx.background_spawn(async move {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let (report, img) = render(&backend, path, opts)?;
@@ -274,6 +282,22 @@ impl Editor {
                 let dirty = std::mem::take(&mut v.dirty);
                 match result {
                     Ok((report, img)) => {
+                        if picking {
+                            v.detail = report.picked;
+                            v.panel = Some(Panel::Meshes);
+                        }
+                        if v.playing && !picking {
+                            let ms = started.elapsed().as_secs_f32() * 1000.;
+                            v.average_ms = v.average_ms * 0.85 + ms * 0.15;
+                            if v.average_ms > 20. {
+                                v.scale = (v.scale - 0.05).max(0.5);
+                            } else if v.average_ms < 12. {
+                                v.scale = (v.scale + 0.025).min(1.);
+                            }
+                        } else if !v.playing {
+                            v.scale = 1.;
+                            v.average_ms = 16.;
+                        }
                         v.report = report;
                         v.frame = img;
                     }
@@ -310,12 +334,7 @@ impl Editor {
             },
             move |editor, dest| {
                 editor.job = Some(Box::new(move || {
-                    let (_, mut frame) = render(&backend, path, opts)?;
-                    for pixel in frame.pixels.as_chunks_mut::<4>().0 {
-                        pixel.swap(0, 2);
-                    }
-                    let size = (frame.width, frame.height);
-                    save_png(&dest, frame)?;
+                    let size = export_png(&dest, &backend, &path, opts)?;
                     Ok(JobResult::DialogCompleted(Box::new(move |editor| {
                         editor.status =
                             format!("Saved {} × {} PNG · {}", size.0, size.1, dest.display());
@@ -390,11 +409,16 @@ impl Editor {
             .detach();
         }
         // GPUI keeps each RenderImage in the sprite atlas until explicitly removed.
-        let images = match &self.visual {
+        let mut images = match &self.visual {
             Some(Visual::Model(v)) => vec![v.frame.clone()],
             Some(Visual::Compare(v)) => vec![v.before.clone(), v.after.clone()],
             None => Vec::new(),
         };
+        if let Some(pin) = &self.tools.pinned
+            && !images.iter().any(|im| Arc::ptr_eq(im, pin))
+        {
+            images.push(pin.clone());
+        }
         for old in std::mem::replace(&mut self.displayed_images, images) {
             if !self
                 .displayed_images
@@ -415,29 +439,119 @@ impl Editor {
                     (height * scale).round().clamp(16., 2160.) as u32,
                 ]
             } else {
-                [768, 768]
+                // The docked viewport is 294 logical pixels high. Avoid allocating
+                // an oversized framebuffer on low-DPI screens.
+                let side = (294. * window.scale_factor()).ceil().clamp(384., 1024.) as u32;
+                [side, side]
             };
-            if size != v.options.size {
+            let size = if v.playing {
+                size.map(|n| ((n as f32 * v.scale) as u32).max(16))
+            } else {
+                size
+            };
+            if size != v.options.size || (v.dirty && !v.pending) {
+                v.dirty = false;
                 v.options.size = size;
                 self.redraw(cx);
             }
         }
     }
 }
-fn save_png(dest: &std::path::Path, frame: PixelsPreview) -> Result<()> {
-    use image::ImageEncoder;
+fn export_png(
+    dest: &std::path::Path,
+    backend: &Mutex<Backend>,
+    path: &std::path::Path,
+    mut opts: Options,
+) -> Result<(usize, usize)> {
+    let transparent = opts.background == 4;
+    ensure!(
+        !transparent || !opts.cpu,
+        "Transparent export requires GPU rendering"
+    );
+    opts.pick = None;
+    if transparent {
+        opts.aa = false;
+    }
+    let count = 15;
+    opts.size[1] /= count;
+    let mut next = |index| {
+        opts.strip = Some([index, count]);
+        opts.transient = index + 1 == count;
+        let (report, mut frame) = render(backend, path.to_owned(), opts.clone())?;
+        let cpu = report.device.starts_with("CPU");
+        ensure!(
+            !cpu || (index == 0 && !transparent),
+            "GPU unavailable during PNG export"
+        );
+        for pixel in frame.pixels.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+            // GPU alpha blending stores premultiplied linear RGB, PNG expects straight alpha.
+            if transparent && pixel[3] > 0 && pixel[3] < 255 {
+                let alpha = f32::from(pixel[3]) / 255.;
+                for c in &mut pixel[..3] {
+                    let value = f32::from(*c) / 255.;
+                    let linear = if value <= 0.04045 {
+                        value / 12.92
+                    } else {
+                        ((value + 0.055) / 1.055).powf(2.4)
+                    };
+                    let straight = (linear / alpha).min(1.);
+                    let srgb = if straight <= 0.0031308 {
+                        straight * 12.92
+                    } else {
+                        1.055 * straight.powf(1. / 2.4) - 0.055
+                    };
+                    *c = (srgb * 255.).round() as u8;
+                }
+            }
+        }
+        Ok::<_, anyhow::Error>((frame, cpu))
+    };
+    let (first, cpu) = next(0)?;
+    let strips = if cpu { 1 } else { count };
+    let size = (first.width, first.height * strips as usize);
+    save_png(dest, first, strips, |i| next(i).map(|pair| pair.0))?;
+    Ok(size)
+}
+
+fn save_png(
+    dest: &std::path::Path,
+    first: PixelsPreview,
+    count: u32,
+    mut next: impl FnMut(u32) -> Result<PixelsPreview>,
+) -> Result<()> {
+    use std::io::Write;
     ensure!(
         dest.extension()
             .is_some_and(|s| s.eq_ignore_ascii_case("png")),
         "Choose a PNG filename"
     );
     let mut file = tempfile::NamedTempFile::new_in(dest.parent().context("Missing destination")?)?;
-    image::codecs::png::PngEncoder::new(file.as_file_mut()).write_image(
-        &frame.pixels,
-        frame.width as _,
-        frame.height as _,
-        image::ExtendedColorType::Rgba8,
-    )?;
+    let mut encoder = png::Encoder::new(
+        file.as_file_mut(),
+        first.width as u32,
+        first.height as u32 * count,
+    );
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    let mut writer = encoder.write_header()?;
+    {
+        let mut stream = writer.stream_writer()?;
+        stream.write_all(&first.pixels)?;
+        let dimensions = (first.width, first.height);
+        drop(first);
+        for i in 1..count {
+            let frame = next(i)?;
+            ensure!(
+                (frame.width, frame.height) == dimensions,
+                "Frame size changed during export"
+            );
+            stream.write_all(&frame.pixels)?;
+        }
+        stream.finish()?;
+    }
+    writer.finish()?;
     file.persist_noclobber(dest)
         .context("Choose a new PNG filename")?;
     Ok(())
@@ -457,10 +571,19 @@ mod tests {
             bytes: 4,
             pixels: vec![125, 16, 32, 255],
         };
-        save_png(&dest, frame.clone())?;
+        save_png(&dest, frame.clone(), 1, |_| unreachable!())?;
         assert_eq!(image::open(&dest)?.to_rgba8().into_raw(), frame.pixels);
-        assert!(save_png(&dest, frame.clone()).is_err());
-        assert!(save_png(&dest.with_extension("ydr"), frame).is_err());
+        assert!(save_png(&dest, frame.clone(), 1, |_| unreachable!()).is_err());
+        let aborted = folder.path().join("aborted.png");
+        assert!(save_png(&aborted, frame.clone(), 2, |_| anyhow::bail!("lost device")).is_err());
+        assert!(!aborted.exists());
+        let two = folder.path().join("two.png");
+        save_png(&two, frame.clone(), 2, |_| Ok(frame.clone()))?;
+        assert_eq!(
+            image::open(two)?.to_rgba8().into_raw(),
+            frame.pixels.repeat(2)
+        );
+        assert!(save_png(&dest.with_extension("ydr"), frame, 1, |_| unreachable!()).is_err());
         Ok(())
     }
 }
@@ -719,4 +842,42 @@ mod bridge_tests {
         );
         Ok(())
     }
+}
+
+fn thumb_path(folder: &std::path::Path) -> Option<PathBuf> {
+    use sha2::Digest;
+    let hash = sha2::Sha256::digest(folder.as_os_str().as_encoded_bytes());
+    Some(
+        recent_file()?
+            .with_file_name("thumbnails")
+            .join(format!("{hash:x}.bgra")),
+    )
+}
+fn save_thumbnail(folder: &std::path::Path, img: &PixelsPreview) -> Option<()> {
+    let file = thumb_path(folder)?;
+    let parent = file.parent()?;
+    std::fs::create_dir_all(parent).ok()?;
+    let mut bytes = Vec::with_capacity(96 * 96 * 4);
+    for y in 0..96 {
+        for x in 0..96 {
+            let at = ((y * img.height / 96) * img.width + x * img.width / 96) * 4;
+            bytes.extend_from_slice(img.pixels.get(at..at + 4)?);
+        }
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(parent).ok()?;
+    std::io::Write::write_all(&mut temp, &bytes).ok()?;
+    temp.persist(file).ok()?;
+    Some(())
+}
+pub fn thumbnail(folder: &std::path::Path) -> Option<Arc<RenderImage>> {
+    let mut file = std::fs::File::open(thumb_path(folder)?).ok()?;
+    let mut pixels = vec![0; 96 * 96 * 4];
+    std::io::Read::read_exact(&mut file, &mut pixels).ok()?;
+    native_image(PixelsPreview {
+        width: 96,
+        height: 96,
+        bytes: pixels.len(),
+        pixels,
+    })
+    .ok()
 }

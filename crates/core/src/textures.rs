@@ -42,6 +42,33 @@ impl TextureInfo {
 fn halve_rgba(rgba: &[u8], w: usize, h: usize) -> Vec<u8> {
     let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
     let mut out = vec![0; nw * nh * 4];
+    if w == nw * 2 && h == nh * 2 {
+        let row_bytes = nw * 4;
+        let process_row = |(y, out_row): (usize, &mut [u8])| {
+            let r0 = &rgba[(y * 2) * w * 4..];
+            let r1 = &rgba[(y * 2 + 1) * w * 4..];
+            for x in 0..nw {
+                let i0 = x * 8;
+                let o = x * 4;
+                for c in 0..4 {
+                    let sum = r0[i0 + c] as u16
+                        + r0[i0 + 4 + c] as u16
+                        + r1[i0 + c] as u16
+                        + r1[i0 + 4 + c] as u16;
+                    out_row[o + c] = ((sum + 2) >> 2) as u8;
+                }
+            }
+        };
+        if nw * nh >= 16384 {
+            use rayon::prelude::*;
+            out.par_chunks_mut(row_bytes)
+                .enumerate()
+                .for_each(process_row);
+        } else {
+            out.chunks_mut(row_bytes).enumerate().for_each(process_row);
+        }
+        return out;
+    }
     for y in 0..nh {
         for x in 0..nw {
             let mut sum = [0u16; 4];
@@ -267,12 +294,40 @@ impl Resource {
             system >= 64 && size <= 256 * 1024 * 1024,
             "Invalid or oversized texture resource"
         );
-        let mut data = Vec::new();
+        let mut data = Vec::with_capacity(size);
         DeflateDecoder::new(input)
             .take(size as u64 + 1)
             .read_to_end(&mut data)?;
         ensure!(data.len() == size, "Unexpected resource size");
         Self::from_data(header, data, system, graphics, drawable)
+    }
+
+    pub(crate) fn load_metadata(path: &Path) -> Result<Vec<TextureInfo>> {
+        let mut input = BufReader::new(fs::File::open(path)?);
+        let mut header = [0; 16];
+        input.read_exact(&mut header)?;
+        let version = u32::from_le_bytes(read(&header, 4)?);
+        let drawable = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("ydr"));
+        ensure!(
+            &header[..4] == b"RSC7" && version == if drawable { 165 } else { 13 },
+            "Texture optimisation currently supports GTA V Legacy YDR and YTD files"
+        );
+        let system = ydr::page_size(u32::from_le_bytes(read(&header, 8)?)) as usize;
+        let graphics = ydr::page_size(u32::from_le_bytes(read(&header, 12)?)) as usize;
+        let size = system + graphics;
+        ensure!(
+            system >= 64 && size <= 256 * 1024 * 1024,
+            "Invalid or oversized texture resource"
+        );
+        let mut data = vec![0; system];
+        DeflateDecoder::new(input).read_exact(&mut data)?;
+        Ok(Self::from_data(header, data, system, graphics, drawable)?
+            .textures
+            .into_iter()
+            .map(|t| t.info)
+            .collect())
     }
 
     fn from_data(
@@ -558,6 +613,8 @@ impl Resource {
                 "DXT5 needs more space. Increase size reduction or keep the original compression."
             );
             let mut output = Vec::with_capacity(output_len);
+            let mut rgba = Vec::new();
+            let mut encoded = Vec::new();
             for level in skip..info.levels {
                 let w = (width >> level).max(1);
                 let h = (height >> level).max(1);
@@ -576,14 +633,14 @@ impl Resource {
                         padded[..old_len].copy_from_slice(bytes);
                         &padded
                     };
-                    let mut rgba = vec![0; w * h * 4];
+                    rgba.resize(w * h * 4, 0);
                     from.decompress(compressed, w, h, &mut rgba);
                     if to == Format::Bc1 {
                         for pixel in rgba.as_chunks_mut::<4>().0 {
                             pixel[3] = 255;
                         }
                     }
-                    let mut encoded = vec![0; to.compressed_size(w, h)];
+                    encoded.resize(to.compressed_size(w, h), 0);
                     to.compress(&rgba, w, h, texpresso::Params::default(), &mut encoded);
                     ensure!(new_len <= encoded.len(), "Unexpected output mip size");
                     output.extend_from_slice(&encoded[..new_len]);
@@ -611,11 +668,7 @@ impl WeaponPackProject {
     pub fn textures(&self, folder: &Path, asset: &str) -> Result<Vec<TextureInfo>> {
         asset_name(asset)?;
         ensure!(self.assets.contains(asset), "Asset is not in this project");
-        Ok(Resource::load(&folder.join("assets").join(asset))?
-            .textures
-            .into_iter()
-            .map(|t| t.info)
-            .collect())
+        Resource::load_metadata(&folder.join("assets").join(asset))
     }
 
     pub fn optimise_textures(
@@ -750,7 +803,7 @@ impl WeaponPackProject {
         compressed.finish()?;
         staged.as_file().sync_all()?;
         drop(resource);
-        let verified = Resource::load(staged.path())?;
+        let verified = Resource::load_metadata(staged.path())?;
         let backup = folder.join(".texture-backups");
         fs::create_dir_all(&backup)?;
         let original = backup.join(asset);
@@ -761,7 +814,7 @@ impl WeaponPackProject {
             copy.persist_noclobber(original)?;
         }
         staged.persist(path)?;
-        Ok(verified.textures.into_iter().map(|t| t.info).collect())
+        Ok(verified)
     }
 }
 
@@ -806,6 +859,54 @@ impl Resource {
     }
     pub(crate) fn thumbnail(&self, index: usize) -> Result<crate::PixelsPreview> {
         self.decode(index, 512)
+    }
+    // Prefer an authored level when it is complete and belongs to this texture.
+    // The editor thumbnail and resize tools must still sample the original surface.
+    pub(crate) fn decode_map(&self, index: usize, limit: usize) -> Result<crate::PixelsPreview> {
+        let texture = self.textures.get(index).context("Missing texture")?;
+        let info = &texture.info;
+        let (mut w, mut h) = (usize::from(info.width), usize::from(info.height));
+        ensure!(w * h <= 16_777_216, "Preview limited to 16 megapixels");
+        if info.can_reduce
+            && w.max(h) > limit
+            && let Some(codec) = block_format(&info.format)
+        {
+            let mut start = self.system + texture.graphics;
+            let end = self
+                .textures
+                .iter()
+                .filter(|t| t.graphics > texture.graphics)
+                .map(|t| self.system + t.graphics)
+                .min()
+                .unwrap_or(self.data.len())
+                .min(self.data.len());
+            for _ in 1..info.levels {
+                start = start
+                    .checked_add(codec.compressed_size(w, h))
+                    .context("Mip offset overflow")?;
+                w /= 2;
+                h /= 2;
+                if w.min(h) < 4 {
+                    break;
+                }
+                if w.max(h) > limit {
+                    continue;
+                }
+                let bytes = codec.compressed_size(w, h);
+                if start <= end && bytes <= end - start {
+                    let mut pixels = vec![0; w * h * 4];
+                    codec.decompress(&self.data[start..start + bytes], w, h, &mut pixels);
+                    return Ok(crate::PixelsPreview {
+                        width: w,
+                        height: h,
+                        pixels,
+                        bytes,
+                    });
+                }
+                break;
+            }
+        }
+        self.decode(index, limit)
     }
     pub(crate) fn decode(&self, index: usize, limit: usize) -> Result<crate::PixelsPreview> {
         let texture = self.textures.get(index).context("Missing texture")?;
@@ -983,6 +1084,20 @@ mod tests {
         resource
     }
 
+    #[test]
+    fn map_decode_prefers_authored_mips_and_falls_back_on_truncation() -> Result<()> {
+        let mut res = single_level_fixture();
+        res.textures[0].info.levels = 2;
+        res.textures[0].info.can_reduce = true;
+        let start = res.system + res.textures[0].graphics + 512 * 1024;
+        res.data[start..start + 8].copy_from_slice(&[0, 248, 0, 0, 0, 0, 0, 0]);
+        let map = res.decode_map(0, 512)?;
+        assert_eq!(map.width, 512);
+        assert_eq!(&map.pixels[..4], &[255, 0, 0, 255]);
+        res.data.truncate(start + 8);
+        assert_eq!(res.decode_map(0, 512)?.pixels, res.decode(0, 512)?.pixels);
+        Ok(())
+    }
     #[test]
     fn resize_every_step_from_single_level_texture() -> Result<()> {
         let r = single_level_fixture();

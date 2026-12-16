@@ -4,6 +4,8 @@ use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Target {
+    Commands,
+    SettingsQuery,
     Filter,
     Draft,
     Reduction,
@@ -337,6 +339,8 @@ impl Editor {
             }
             let value = &s.buffer.text;
             match &s.target {
+                Commands => self.tools.query.clone_from(value),
+                SettingsQuery => self.tools.settings.clone_from(value),
                 Filter => {
                     self.selection.weapon_filter.clone_from(value);
                     self.selection
@@ -425,6 +429,11 @@ impl Editor {
         }
         let ctrl = shortcut_modifier(&key.modifiers);
         if s.buffer.marked.is_some() {
+            return true;
+        }
+        if s.target == Commands && key.key == "enter" {
+            let result = self.run_first();
+            self.report(result, cx);
             return true;
         }
         if ctrl && matches!(key.key.as_str(), "z" | "y") {

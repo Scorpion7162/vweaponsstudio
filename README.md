@@ -4,10 +4,31 @@
 
 Create, edit, and export weapon packs for your FiveM server.
 
+![Studio with a sample project and the Assets inspector](assets/studio-editor.png)
+
 ## Download
 
-- **Windows** - [Download the latest EXE](https://github.com/Scorpion7162/vweaponsstudio/releases/latest) and open it.
-- **Mac** - Open a successful [macOS build](https://github.com/Scorpion7162/vweaponsstudio/actions/workflows/macos.yml) and download the file for Apple Silicon or Intel from **Artifacts**. Unzip it and open **vWeapons Studio**. macOS may ask you to approve opening the app.
+Choose a package from [GitHub Releases](https://github.com/Scorpion7162/vweaponsstudio/releases/latest). Earlier releases only have the portable Windows executable.
+
+- **Windows installer** — choose the file ending in `-setup.exe`. Setup installs for your account and offers a desktop shortcut and project file integration. Use Windows Installed apps to uninstall.
+- **Windows portable** — open the executable ending in `-windows-x64.exe`. Keep it in a folder where you can write updates.
+- **Mac** — open the DMG for your processor, arm64 for Apple Silicon or x86_64 for Intel. Drag Studio into Applications. The builds are ad hoc signed and unnotarized.
+
+## Project shortcuts
+
+Press **Ctrl+K** (Command+K on macOS) and type part of a command. Enter runs the first match. Escape closes the list. Search Settings by subject, such as “backup” or “theme”. Open **Tasks** in the status bar to see outstanding work and cancel supported transfers.
+
+Open a project by dropping its folder, `project.json` or `Studio.vws`. Keep the launcher beside the JSON and assets. It contains no project data. Tabs reopen saved files from disk, so switching clears the undo stack. Named snapshots preserve metadata only. **Compare with file** accepts another project JSON or a snapshot. Editor presets transfer theme, defaults and export switches without paths or MCP settings.
+
+**Resource report** lists asset sizes, missing files, generated manifest target and duplicate IDs across open projects. **Locate missing assets** copies exact filename matches from the chosen folder and skips existing files. Managed folder updates that change the resource keep full copies under `.export-history` in the project. **Roll back export** restores the most recent verified version that differs from the current resource. Failed or unchanged updates leave the previous revision available. Each update and rollback consumes disk space. Remove older revision folders manually when no longer needed.
+
+In the GPU viewer, middle-click a surface to inspect its mesh. **Save camera** stores one viewpoint. **Pin comparison** keeps a still frame beside the live view. For a cutout, select **Appearance → Background → Transparent** before **Save PNG**. The transparent export disables multisampling.
+
+**Share crash report** in the command palette saves a redacted JSON file after a panic in the current build. It contains only the app version, OS family, architecture and source line. No uploads happen automatically. If an administrator sets `VWS_CRASH_ENDPOINT` to an HTTPS URL, the command offers a one-time upload with the destination and full payload displayed before consent. The receiving server can see the IP address.
+
+## Packaging
+
+Build the release executable, then run `./scripts/package.ps1 -Version 0.2.2` with the actual workspace version and Inno Setup 6 installed. Use `-Compiler` for a custom ISCC location. Run `./scripts/test-install.ps1 -WithBaseline` to install a hash-verified v0.2.2 payload into an isolated directory, upgrade it to the local build and test removal. The test verifies shortcut targets and project commands in a temporary folder and a temporary per-user registry key. Tagged builds can use the GitHub secrets `VWS_PFX` (base64 PFX) and `VWS_PASSWORD` to sign the Windows executable and setup. Without them, both files are unsigned. Scheduled Windows builds are available as Actions artifacts. The updater only follows stable releases. Set the repository variable `VWS_REQUIRE_SIGNING=true` to block a tagged Windows release when the signing certificate is unavailable. The packaging script verifies the signer and timestamp. macOS CI mounts the finished DMG, checks the signature and version, and verifies window startup with an isolated profile on Intel and Apple Silicon.
 
 ## Updates
 
@@ -37,17 +58,20 @@ To edit a pack you already have, choose **Import existing resource** and select 
 - **Ctrl-click** entries to edit matching fields together. The status bar shows the selection count. Editing a field affects the full selection. Single-click an entry to return to individual edits. Rename one entry at a time.
 - **Ctrl+Z** and **Ctrl+Y** step through up to 30 metadata revisions for the open project. Use **File → Edit → Compare with saved** to review changes against the last save. With immediate autosave, the saved copy may already match.
 - **File → Edit → Restore backup** opens the project's `.backups` folder. Choose a project snapshot to restore. Undo can reverse the restore. History tracks metadata and asset references. Replacing a binary asset or changing its pixels is outside this history. Original textures are kept in `.texture-backups`.
-- After an interrupted session, opening the app without a project argument reopens the last project. With delayed autosave, a newer valid checkpoint in `.recovery` restores applied edits. Uncommitted text and unfinished drafts aren't checkpointed. A normal close clears the session marker.
+- When Studio detects that another program changed the project, it saves the local metadata in a separate `.backups/conflict-*.json` file. Reopen the project, compare that snapshot with the external changes, and use **Restore backup** if you want the local version.
+- After an interrupted session, opening the app without a project argument reopens the last project. With delayed autosave, a newer valid checkpoint in `.recovery` offers a choice to restore applied edits or keep the saved version. Uncommitted text and unfinished drafts aren't checkpointed. A normal close clears the session marker.
 - Use **File → Help → Open diagnostics folder** for the local log and panic backtraces. Review logs for private file paths before sharing.
 
 ## Previews and export
 
-Select **3D** beside a legacy YDR. Drag to orbit, right or middle drag to pan, and scroll to zoom. **Expand** opens a larger viewport. F11 toggles fullscreen. **Reset view** restores the camera. Open **Appearance** for lighting, backgrounds and wireframe. **Meshes & materials** contains detail levels and visibility. Select a mesh to see its textures. **Animation** appears on supported GPU models with a skeleton. **Performance** shows the renderer, estimated GPU allocations, memory budget and anti-aliasing controls. **Save PNG** renders a new 3840 × 2160 image on the GPU. Choose an unused filename.
+Select **3D** beside a legacy YDR. Drag to orbit, right drag to pan, middle-click to select a mesh, and scroll to zoom. **Expand** opens a larger viewport. F11 toggles fullscreen. **Reset view** restores the camera. Open **Appearance** for lighting, backgrounds and wireframe. **Meshes & materials** contains detail levels and visibility. Select a mesh to see its textures. **Animation** appears on supported GPU models with a skeleton. **Performance** shows the renderer, estimated GPU allocations, memory budget and anti-aliasing controls. **Save PNG** renders a new 3840 × 2160 image on the GPU. Choose an unused filename.
 
-- Cycle through Studio, Daylight and Dark lighting and four background colours. Switch between the lit model, diffuse RGB, diffuse alpha, normal and specular maps. Toggle wireframe, soft shadows and 4× MSAA.
+- Cycle through Studio, Daylight and Dark lighting and adjust light direction and intensity. Choose one of four background colours or a transparent background. Inspect RGB, alpha, normal and specular maps, surface normals, UV checker, direct and indirect lighting. Toggle wireframe, soft shadows and 4× MSAA.
+- **Appearance → Load HDR panorama** accepts a 2:1 Radiance `.hdr` image up to 4096 × 2048 and 64 MiB. Studio projects the image onto nine spherical harmonics for diffuse lighting and soft reflections. Small, bright details blur. Use **Clear HDR lighting** to return to the preset. The panorama affects the current preview and PNG export. It is not saved in the project.
+- **Save PNG** streams 15 horizontal strips to a temporary file and publishes the result only after encoding succeeds. The camera framing and shadows use full-image coordinates. An interrupted export leaves the destination untouched.
 - **LOD** cycles through automatic and available internal detail levels. Automatic selection uses zoom. Open a separate `_hi.ydr` from the assets list to inspect that file. Each mesh lists its shader hash and texture references and can be hidden individually.
 - The viewer checks embedded textures, matching dictionaries (including `+hi`), then unique texture names in up to 256 sibling YTD files. Ambiguous or unavailable maps stay unresolved. **Highlight missing** marks affected materials in pink in the lit view.
-- The memory control cycles between 128, 256, 512 and 1024 MiB. The displayed estimate covers GPU textures, buffers and render targets. Driver allocations and CPU memory are separate. The renderer drops MSAA when needed. A worker crash or timeout triggers a restart with a simpler 384 × 384 CPU view. Reopen the model to retry the GPU.
+- The memory control cycles between 128, 256, 512 and 1024 MiB. The displayed estimate covers GPU textures, buffers and render targets. Driver allocations and CPU memory are separate. The renderer drops MSAA when needed. Texture resolution follows the viewport, with authored mipmaps preferred when available. Zooming beyond 2× or saving a 4K PNG requests maps up to 4096 pixels within the memory budget. Wireframe indices are allocated only in wireframe mode. A worker crash or timeout triggers a restart with a simpler 384 × 384 CPU view. Reopen the model to retry the GPU.
 
 Rendering runs in an isolated Rust process. It reads the model’s declared texture dictionary, bump strength, specular intensity, falloff, Fresnel and emissive parameters. Lighting and reflections approximate the game. Enhanced resources and some specialised shaders are unsupported.
 
@@ -61,7 +85,7 @@ In **Textures**, choose **Preview changes** to compare the original with the cur
 
 **Export Resource** shows validation, file counts, estimated size and the five most recent export profiles. **Use** loads the profile's destination and inclusion settings into a new export. **Update** uses the current project and options to refresh a managed folder. ZIP files always require a new destination.
 
-Folder exports include `.vws-export.json`. Keep this file for incremental updates. The app checks existing content, stages the new resource beside the destination and reuses unchanged files where hard links are supported. It refuses untracked or externally modified files. Removing a file from the project also removes it from the updated export. Cancel before publication to leave the existing folder intact. If publication fails after moving the previous folder, the app attempts to restore it and reports the backup location if restoration fails.
+Folder exports include `.vws-export.json`. Keep this file for incremental updates. The app checks existing content, stages the new resource beside the destination and reuses unchanged files where hard links are supported. It refuses untracked files, unexpected directories and externally modified files. Removing a file from the project also removes it from the updated export. Cancel before publication to leave the existing folder intact. If publication fails after moving the previous folder, the app attempts to restore it and reports the backup location if restoration fails.
 
 ## Regression checks
 

@@ -6,6 +6,8 @@ on:
     paths:
       - 'crates/**'
       - 'assets/**'
+      - 'installer/**'
+      - 'scripts/package.ps1'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/version.yml'
@@ -55,4 +57,3 @@ jobs:
           TAG: ${{ steps.bump.outputs.tag }}
         run: |
           gh workflow run windows.yml --ref "$TAG"
-          gh workflow run macos.yml --ref "$TAG"

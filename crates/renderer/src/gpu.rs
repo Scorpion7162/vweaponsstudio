@@ -10,13 +10,13 @@ const DEPTH: w::TextureFormat = w::TextureFormat::Depth32Float;
 pub(super) struct Scene {
     vertices: w::Buffer,
     indices: w::Buffer,
-    edges: w::Buffer,
+    edges: Option<w::Buffer>,
     groups: Vec<w::BindGroup>,
     centers: Vec<Vec3>,
     center: Vec3,
     extent: f32,
     posed: bool,
-    shadow_key: Option<(usize, Vec<usize>)>,
+    shadow_key: Option<((usize, u8), Vec<usize>)>,
 }
 struct Targets {
     size: [u32; 2],
@@ -172,7 +172,7 @@ impl Gpu {
         let sun = layout(d, &[uniform]);
         let globals = buffer(
             d,
-            &[0f32; 48],
+            &[0f32; 84],
             w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
         );
         let shadow = d
@@ -333,11 +333,6 @@ impl Gpu {
             .flatten()
             .map(|&i| i as u32)
             .collect::<Vec<_>>();
-        let edges = m
-            .triangles
-            .iter()
-            .flat_map(|&[a, b, c]| [a, b, b, c, c, a].map(|i| i as u32))
-            .collect::<Vec<_>>();
         let sampler = d.create_sampler(&w::SamplerDescriptor {
             address_mode_u: w::AddressMode::Repeat,
             address_mode_v: w::AddressMode::Repeat,
@@ -416,7 +411,7 @@ impl Gpu {
                 w::BufferUsages::VERTEX | w::BufferUsages::COPY_DST,
             ),
             indices: buffer(d, &indices, w::BufferUsages::INDEX),
-            edges: buffer(d, &edges, w::BufferUsages::INDEX),
+            edges: None,
             groups,
             centers,
             center: (lo + hi) * 0.5,
@@ -431,7 +426,7 @@ impl Gpu {
         let row = (w * 4).next_multiple_of(256);
         let base = 4 * 1024 * 1024
             + m.vertices.len() * 32
-            + m.triangles.len() * 36
+            + m.triangles.len() * if o.wire { 36 } else { 12 }
             + row as usize * h as usize * 2
             + (0..3)
                 .map(|i| {
@@ -440,7 +435,7 @@ impl Gpu {
                         .map(|mat| &mat.maps[i])
                         .collect::<std::collections::HashSet<_>>()
                         .iter()
-                        .map(|key| m.textures.get(*key).map_or(4, |t| t.pixels.len()))
+                        .map(|key| m.textures.get(*key).map_or(4, |t| t.width * t.height * 4))
                         .sum::<usize>()
                 })
                 .sum::<usize>();
@@ -469,45 +464,71 @@ impl Gpu {
             self.scene = Some(self.upload(m)?);
         }
         let scene = self.scene.as_mut().unwrap();
+        if !o.wire {
+            scene.edges = None;
+        }
+        let mut skinned = None;
         if !o.pose.is_empty() || scene.posed {
             scene.shadow_key = None;
             let vertices = skin(m, o, scene.center, scene.extent)?;
             self.queue
                 .write_buffer(&scene.vertices, 0, bytemuck::cast_slice(&vertices));
             scene.posed = !o.pose.is_empty();
+            if o.pick.is_some() {
+                skinned = Some(vertices);
+            }
         }
         let d = &self.device;
         let (s, c) = o.yaw.sin_cos();
         let (t, p) = o.pitch.clamp(-1.54, 1.54).sin_cos();
         let eye = Vec3::new(s * p, c * p, t) * 3.;
-        let aspect = w as f32 / h as f32;
+        let [index, count] = o.strip.unwrap_or([0, 1]);
+        let aspect = w as f32 / (h * count) as f32;
         let x = 0.69 * aspect.max(1.) / o.zoom;
         let y = x / aspect;
         let view = Mat4::from_translation(Vec3::new(o.pan[0], o.pan[1], 0.))
             * Mat4::orthographic_rh(-x, x, -y, y, 0.1, 6.)
             * Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Z);
+        // Remap only clip-space Y so lighting and shadow coordinates stay unchanged.
+        let view = Mat4::from_translation(Vec3::new(0., (2 * index + 1) as f32 - count as f32, 0.))
+            * Mat4::from_scale(Vec3::new(1., count as f32, 1.))
+            * view;
+        if let Some(point) = o.pick {
+            let vertices = match skinned {
+                Some(v) => v,
+                None => skin(m, o, scene.center, scene.extent)?,
+            };
+            info.picked = pick_part(m, &vertices, view, point, &o.hidden);
+        }
         let (sun, tint, strength) = match o.preset {
             1 => (Vec3::new(0.6, -0.25, 1.), [1., 0.94, 0.78, 0.55], 1.55),
             2 => (Vec3::new(-1., -0.4, 0.4), [0.48, 0.68, 1., 0.18], 1.15),
             _ => (Vec3::new(-0.6, 0.8, 1.), [0.95, 0.98, 1., 0.38], 1.1),
         };
-        let sun = sun.normalize();
+        let direction = (o.preset, o.azimuth % 8);
+        let sun = glam::Mat3::from_rotation_z(f32::from(direction.1) * std::f32::consts::FRAC_PI_4)
+            * sun.normalize();
+        let strength = strength * f32::from(o.intensity.min(200)) / 100.;
         let light = Mat4::orthographic_rh(-0.95, 0.95, -0.95, 0.95, 0.1, 4.)
             * Mat4::look_at_rh(sun * 2., Vec3::ZERO, Vec3::Z);
-        let data = [
-            &view.to_cols_array()[..],
-            &light.to_cols_array(),
-            &eye.extend(1.).to_array(),
-            &sun.extend(strength).to_array(),
-            &tint,
-            &[
-                o.channel as f32,
-                o.highlight as u8 as f32,
-                o.shadows as u8 as f32,
-                o.wire as u8 as f32,
-            ],
-        ]
-        .concat();
+        let mut data = [0.0f32; 84];
+        data[0..16].copy_from_slice(&view.to_cols_array());
+        data[16..32].copy_from_slice(&light.to_cols_array());
+        data[32..36].copy_from_slice(&eye.extend(1.).to_array());
+        data[36..40].copy_from_slice(&sun.extend(strength).to_array());
+        data[40..44].copy_from_slice(&tint);
+        data[44..48].copy_from_slice(&[
+            o.channel as f32,
+            o.highlight as u8 as f32,
+            o.shadows as u8 as f32,
+            o.wire as u8 as f32,
+        ]);
+        data[48..84].copy_from_slice(
+            o.environment
+                .as_ref()
+                .unwrap_or(&[[0.; 4]; 9])
+                .as_flattened(),
+        );
         self.queue
             .write_buffer(&self.globals, 0, bytemuck::cast_slice(&data));
         let mut order = (0..m.parts.len())
@@ -515,9 +536,16 @@ impl Gpu {
             .collect::<Vec<_>>();
         let blend = |id: usize| matches!(m.materials[m.parts[id].material].bucket, 1 | 2);
         order.sort_by(|&a, &b| {
-            blend(a).cmp(&blend(b)).then_with(|| {
-                eye.dot(scene.centers[a])
-                    .total_cmp(&eye.dot(scene.centers[b]))
+            let ba = blend(a);
+            let bb = blend(b);
+            ba.cmp(&bb).then_with(|| {
+                let da = eye.dot(scene.centers[a]);
+                let db = eye.dot(scene.centers[b]);
+                if ba {
+                    da.total_cmp(&db)
+                } else {
+                    db.total_cmp(&da)
+                }
             })
         });
         let Targets {
@@ -563,15 +591,24 @@ impl Gpu {
         let [r, g, b] = match o.background {
             1 => [0.28, 0.30, 0.33],
             2 => [0.88, 0.9, 0.95],
-            3 => [0.; 3],
+            3 | 4 => [0.; 3],
             _ => [0.01, 0.013, 0.018],
         };
         let colors = [Some(w::RenderPassColorAttachment {
             view: msaa.as_ref().unwrap_or(resolved),
             resolve_target: aa.then_some(resolved),
             ops: w::Operations {
-                load: w::LoadOp::Clear(w::Color { r, g, b, a: 1. }),
-                store: w::StoreOp::Store,
+                load: w::LoadOp::Clear(w::Color {
+                    r,
+                    g,
+                    b,
+                    a: if o.background == 4 { 0. } else { 1. },
+                }),
+                store: if aa {
+                    w::StoreOp::Discard
+                } else {
+                    w::StoreOp::Store
+                },
             },
         })];
         for shadow in [true, false] {
@@ -580,11 +617,11 @@ impl Gpu {
                     || scene
                         .shadow_key
                         .as_ref()
-                        .is_some_and(|(light, hidden)| *light == o.preset && *hidden == o.hidden)
+                        .is_some_and(|(light, hidden)| *light == direction && *hidden == o.hidden)
                 {
                     continue;
                 }
-                scene.shadow_key = Some((o.preset, o.hidden.clone()));
+                scene.shadow_key = Some((direction, o.hidden.clone()));
             }
             let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {
                 label: None,
@@ -593,7 +630,11 @@ impl Gpu {
                     view: if shadow { &self.shadow } else { depth },
                     depth_ops: Some(w::Operations {
                         load: w::LoadOp::Clear(1.),
-                        store: w::StoreOp::Store,
+                        store: if shadow {
+                            w::StoreOp::Store
+                        } else {
+                            w::StoreOp::Discard
+                        },
                     }),
                     stencil_ops: None,
                 }),
@@ -603,13 +644,25 @@ impl Gpu {
             pass.set_vertex_buffer(0, scene.vertices.slice(..));
             pass.set_index_buffer(
                 if wire {
-                    scene.edges.slice(..)
+                    scene
+                        .edges
+                        .get_or_insert_with(|| {
+                            let edges = m
+                                .triangles
+                                .iter()
+                                .flat_map(|&[a, b, c]| [a, b, b, c, c, a].map(|i| i as u32))
+                                .collect::<Vec<_>>();
+                            buffer(d, &edges, w::BufferUsages::INDEX)
+                        })
+                        .slice(..)
                 } else {
                     scene.indices.slice(..)
                 },
                 w::IndexFormat::Uint32,
             );
             pass.set_bind_group(0, if shadow { &self.light } else { &self.main }, &[]);
+            let mut last_pipeline = usize::MAX;
+            let mut last_material = usize::MAX;
             for &id in &order {
                 let part = &m.parts[id];
                 let pipeline = if shadow {
@@ -617,12 +670,18 @@ impl Gpu {
                 } else {
                     variant + blend(id) as usize
                 };
-                pass.set_pipeline(
-                    self.pipelines[pipeline]
-                        .get()
-                        .context("Missing draw pipeline")?,
-                );
-                pass.set_bind_group(1, &scene.groups[part.material], &[]);
+                if pipeline != last_pipeline {
+                    pass.set_pipeline(
+                        self.pipelines[pipeline]
+                            .get()
+                            .context("Missing draw pipeline")?,
+                    );
+                    last_pipeline = pipeline;
+                }
+                if part.material != last_material {
+                    pass.set_bind_group(1, &scene.groups[part.material], &[]);
+                    last_material = part.material;
+                }
                 let count = if wire { 6 } else { 3 };
                 pass.draw_indexed(
                     (count * part.first) as u32..(count * (part.first + part.count)) as u32,
@@ -666,9 +725,22 @@ impl Gpu {
 // start in model space, so the palette must include the inverse bind transform.
 fn skin(m: &Mesh, o: &Options, center: Vec3, extent: f32) -> Result<Vec<[f32; 8]>> {
     use glam::Quat;
-    let mut rest: Vec<Mat4> = Vec::new();
-    let mut current: Vec<Mat4> = Vec::new();
-    let mut palette = vec![];
+    let mut rest: Vec<Mat4> = Vec::with_capacity(m.bones.len());
+    let mut current: Vec<Mat4> = Vec::with_capacity(m.bones.len());
+    let mut palette = Vec::with_capacity(m.bones.len());
+    let mut pose_map = std::collections::HashMap::<
+        u16,
+        (Option<[f32; 4]>, Option<[f32; 4]>, Option<[f32; 4]>),
+    >::with_capacity(o.pose.len());
+    for &(tag, track, v) in &o.pose {
+        let entry = pose_map.entry(tag).or_default();
+        match track {
+            0 => entry.0 = Some(v),
+            1 => entry.1 = Some(v),
+            2 => entry.2 = Some(v),
+            _ => {}
+        }
+    }
     for bone in &m.bones {
         let mut t = Vec3::from_array(bone.translation);
         let mut q = Quat::from_array(bone.rotation);
@@ -686,14 +758,15 @@ fn skin(m: &Mesh, o: &Options, center: Vec3, extent: f32) -> Result<Vec<[f32; 8]
             Mat4::from_scale_rotation_translation(s, q.normalize(), t),
         );
         rest.push(bind);
-        for &(tag, track, v) in &o.pose {
-            if tag == bone.tag {
-                match track {
-                    0 => t = Vec3::from_slice(&v),
-                    1 => q = Quat::from_array(v),
-                    2 => s = Vec3::from_slice(&v),
-                    _ => {}
-                }
+        if let Some(&(pt, pq, ps)) = pose_map.get(&bone.tag) {
+            if let Some(v) = pt {
+                t = Vec3::from_slice(&v);
+            }
+            if let Some(v) = pq {
+                q = Quat::from_array(v);
+            }
+            if let Some(v) = ps {
+                s = Vec3::from_slice(&v);
             }
         }
         let pose = world(
@@ -765,4 +838,70 @@ fn weighted_pose_respects_bind_and_parent() -> Result<()> {
     o.pose = vec![(42, 1, [0.; 4])];
     assert!(skin(&m, &o, Vec3::ZERO, 1.).is_err());
     Ok(())
+}
+
+// Orthographic projection keeps depth linear across each projected triangle.
+fn pick_part(
+    mesh: &Mesh,
+    vertices: &[[f32; 8]],
+    view: Mat4,
+    point: [f32; 2],
+    hidden: &[usize],
+) -> Option<usize> {
+    let projected = vertices
+        .iter()
+        .map(|p| view.transform_point3(Vec3::from_slice(p)))
+        .collect::<Vec<_>>();
+    let mut depth = f32::INFINITY;
+    let mut selected = None;
+    for (id, part) in mesh.parts.iter().enumerate() {
+        if hidden.contains(&id) {
+            continue;
+        }
+        for triangle in &mesh.triangles[part.first..part.first + part.count] {
+            let [a, b, c] = triangle.map(|i| projected[i]);
+            let ab = (b - a).truncate();
+            let ac = (c - a).truncate();
+            let d = glam::Vec2::from_array(point) - a.truncate();
+            let area = ab.perp_dot(ac);
+            if area.abs() < 1e-10 {
+                continue;
+            }
+            let u = d.perp_dot(ac) / area;
+            let v = ab.perp_dot(d) / area;
+            if u < 0. || v < 0. || u + v > 1. {
+                continue;
+            }
+            let z = a.z + u * (b.z - a.z) + v * (c.z - a.z);
+            if (0.0..=1.0).contains(&z) && z < depth {
+                depth = z;
+                selected = Some(id);
+            }
+        }
+    }
+    selected
+}
+#[test]
+fn pick_frontmost_visible_part() {
+    let mesh = Mesh {
+        triangles: vec![[0, 1, 2], [3, 4, 5]],
+        parts: (0..2)
+            .map(|first| vweapons_core::Part {
+                first,
+                count: 1,
+                material: 0,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let mut vertices = [[0.; 8]; 6];
+    for (i, v) in vertices.iter_mut().enumerate() {
+        v[0] = f32::from(i % 3 == 1);
+        v[1] = f32::from(i % 3 == 2);
+        v[2] = if i < 3 { 0.9 } else { 0.1 };
+    }
+    let pick = |point, hidden: &[usize]| pick_part(&mesh, &vertices, Mat4::IDENTITY, point, hidden);
+    assert_eq!(pick([0.2, 0.2], &[]), Some(1));
+    assert_eq!(pick([0.2, 0.2], &[1]), Some(0));
+    assert_eq!(pick([-0.1, 0.1], &[]), None);
 }

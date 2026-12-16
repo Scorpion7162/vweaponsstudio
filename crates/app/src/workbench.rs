@@ -231,6 +231,9 @@ impl Section {
     }
 }
 
+#[path = "tools.rs"]
+mod tools;
+pub(super) use tools::Tools;
 type Command = fn(&mut Editor) -> Result<()>;
 
 fn control(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
@@ -509,7 +512,11 @@ impl Editor {
                             .flex()
                             .justify_between()
                             .gap_2()
-                            .child(div().truncate().child(name))
+                            .items_center()
+                            .when_some(recent.thumbnail.clone(), |d, thumb| {
+                                d.child(img(thumb).size(px(38.)).rounded_md().mr_2())
+                            })
+                            .child(div().flex_1().truncate().child(name))
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -556,7 +563,7 @@ impl Editor {
             (
                 "folder",
                 "Open project",
-                "Load an existing project.json workspace.",
+                "Open a Studio.vws launcher or project.json.",
                 Some(Self::open as Command),
             ),
             (
@@ -765,7 +772,7 @@ impl Editor {
     }
     fn drawer(&self, drawer: &Drawer, cx: &mut Context<Self>) -> Div {
         let title = match drawer {
-            Drawer::Changes(_) => "Changes since save",
+            Drawer::Changes(_) => "Project report",
             Drawer::SelectedXml => "Selected XML",
             Drawer::File(name) => name,
             Drawer::Validation => "Validation",
@@ -832,7 +839,7 @@ impl Editor {
                         .map(|index| {
                             let line = &lines[index];
                             let color = if line.trim_start().starts_with('<')
-                                || line.trim_start().starts_with("data_file")
+                                || line.contains(" → ") || line.starts_with("Duplicate ·") || line.starts_with("Missing ·") || line.trim_start().starts_with("data_file")
                             {
                                 ACCENT
                             } else {
@@ -966,14 +973,15 @@ fn sound_label(value: &str) -> &str {
         .map_or(value, |(_, label)| *label)
 }
 
-fn field_choices(tag: &str, value: &str) -> Vec<&'static str> {
+fn field_choices(tag: &str, value: &str) -> std::borrow::Cow<'static, [&'static str]> {
+    use std::borrow::Cow;
     if tag == "Audio" {
-        return SOUND_SETS.iter().map(|(sound, _)| *sound).collect();
+        return Cow::Owned(SOUND_SETS.iter().map(|(sound, _)| *sound).collect());
     }
     if value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("false") {
-        return vec!["true", "false"];
+        return Cow::Borrowed(&["true", "false"]);
     }
-    let choices: &[&str] = match tag {
+    let choices: &'static [&'static str] = match tag {
         "DamageType" => &["BULLET", "MELEE", "EXPLOSIVE", "FIRE", "ELECTRIC", "NONE"],
         "WeaponAttachBone" => &[
             "WAPClip",
@@ -988,9 +996,9 @@ fn field_choices(tag: &str, value: &str) -> Vec<&'static str> {
         _ => &[],
     };
     if choices.contains(&value) {
-        choices.to_vec()
+        Cow::Borrowed(choices)
     } else {
-        Vec::new()
+        Cow::Borrowed(&[])
     }
 }
 fn archetype_icon(archetype: Archetype) -> &'static str {
@@ -1036,7 +1044,7 @@ fn simple_field(component: bool, section: Section, tag: &str) -> bool {
     }
     match section {
         Section::Aim => aim_group(tag).0 < 4,
-        Section::General => matches!(tag, "Name" | "Model" | "HumanNameHash" | "Audio"),
+        Section::General => matches!(tag, "Name" | "Model" | "HumanNameHash"),
         Section::Ammo => ammo_field(tag),
         Section::Effects => matches!(
             tag,
@@ -1317,6 +1325,14 @@ impl Default for Panes {
     }
 }
 impl Panes {
+    pub(super) fn load(p: &Preferences) -> Self {
+        Self {
+            preferred: p.pane_widths.map(|w| w.clamp(160., 1600.)),
+            hidden: p.pane_hidden,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn reveal(&mut self, side: usize) {
         self.hidden[side] = false;
         self.priority = side;
@@ -1437,7 +1453,10 @@ impl Editor {
                             this.panes.priority = side;
                             if event.click_count == 2 {
                                 this.panes.preferred[side] = Panes::default().preferred[side];
-                                this.panes.drag = None;
+                                this.persist_layout(cx);
+                                if this.panes.drag.take().is_some() {
+                                    this.persist_layout(cx);
+                                }
                                 cx.stop_propagation();
                                 cx.notify();
                                 return;
@@ -1492,6 +1511,7 @@ impl Editor {
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
                             this.panes.toggle(side);
+                            this.persist_layout(cx);
                             cx.stop_propagation();
                             cx.notify();
                         }),
@@ -1592,7 +1612,9 @@ impl Render for Editor {
                         cx.notify();
                         return;
                     }
-                    this.panes.drag = None;
+                    if this.panes.drag.take().is_some() {
+                        this.persist_layout(cx);
+                    }
                 }
                 if let Some(crate::visual::Visual::Compare(v)) = &mut this.visual {
                     if event.pressed_button != Some(MouseButton::Left) {
@@ -1624,7 +1646,9 @@ impl Render for Editor {
                     if let Some(s) = &mut this.input {
                         s.dragging = false;
                     }
-                    this.panes.drag = None;
+                    if this.panes.drag.take().is_some() {
+                        this.persist_layout(cx);
+                    }
                     this.finish_numeric_drag(Some(event.position.x), cx);
                 }),
             )
@@ -1640,6 +1664,7 @@ impl Render for Editor {
             .text_size(px(13.))
             .font_family(UI_FONT)
             .child(self.toolbar(window, cx))
+            .children(self.tools_view(cx))
             .when_some(self.updates.version(), |view, version| {
                 view.child(
                     div()
@@ -1761,7 +1786,16 @@ impl Render for Editor {
         } else {
             status = status.child(self.status.clone());
         }
-        view = view.child(status);
+        view = view
+            .when(self.tools.tasks, |d| d.child(self.task_panel(cx)))
+            .child(status.child(
+                control("show-tasks", if self.busy { "Tasks •" } else { "Tasks" }).on_click(
+                    cx.listener(|e, _, _, cx| {
+                        e.tools.tasks = !e.tools.tasks;
+                        cx.notify();
+                    }),
+                ),
+            ));
         if export_open {
             view = view.child(self.export_dialog(window, cx));
         } else if self.project.is_some() && self.dialogs.menu.is_some() {
@@ -1819,8 +1853,19 @@ impl Render for Editor {
     }
 }
 
+pub(crate) fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let n = needle.as_bytes();
+    haystack
+        .as_bytes()
+        .windows(n.len())
+        .any(|w| w.eq_ignore_ascii_case(n))
+}
+
 fn node_matches(n: &Node, q: &str) -> bool {
-    let has = |s: &str| s.to_ascii_lowercase().contains(q);
+    let has = |s: &str| contains_ascii_ignore_case(s, q);
     has(&n.tag)
         || has(&n.text)
         || n.attributes.iter().any(|(k, v)| has(k) || has(v))
@@ -1865,8 +1910,27 @@ fn issue_target(project: &WeaponPackProject, text: &str) -> Option<(bool, usize,
 
 #[cfg(test)]
 mod search_tests {
-    use super::{issue_target, node_matches};
+    use super::{Section, issue_target, node_matches, simple_field};
     use vweapons_core::{Archetype, WeaponPackProject};
+
+    #[test]
+    fn sound_set_only_appears_in_audio_and_vfx() {
+        for section in [
+            Section::General,
+            Section::Ballistics,
+            Section::Ammo,
+            Section::Recoil,
+            Section::Effects,
+            Section::Aim,
+        ] {
+            assert_eq!(
+                simple_field(false, section, "Audio"),
+                section == Section::Effects
+            );
+        }
+        assert!(Section::of("Audio") == Section::Effects);
+    }
+
     #[test]
     fn sizes_keep_small_exports_visible() {
         assert_eq!(super::display_size(17), "17 B");

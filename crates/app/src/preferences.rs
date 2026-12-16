@@ -17,6 +17,9 @@ pub enum Theme {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
+    pub camera: Option<[f32; 5]>,
+    pub pane_widths: [f32; 2],
+    pub pane_hidden: [bool; 2],
     pub profiles: Vec<ExportProfile>,
     pub theme: Theme,
     pub accent: u32,
@@ -37,6 +40,9 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            camera: None,
+            pane_widths: [244., 320.],
+            pane_hidden: [false; 2],
             profiles: Vec::new(),
             theme: Theme::Carbon,
             accent: 0xf97316,

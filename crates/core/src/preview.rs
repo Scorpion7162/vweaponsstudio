@@ -238,21 +238,29 @@ impl Mesh {
     pub fn index_library(dir: &Path) -> Result<()> {
         let mut files = std::fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
         files.sort_by_key(|entry| entry.file_name());
-        let mut index = BTreeMap::new();
-        for file in files {
-            if !file.file_type()?.is_file()
-                || !file
-                    .path()
-                    .extension()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("ytd"))
-            {
-                continue;
-            }
-            if let Ok(names) = Resource::dictionary_names(&file.path()) {
+        let ytd_files: Vec<_> = files
+            .into_iter()
+            .filter(|file| {
+                file.file_type().is_ok_and(|t| t.is_file())
+                    && file
+                        .path()
+                        .extension()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("ytd"))
+            })
+            .collect();
+        use rayon::prelude::*;
+        let scanned: Vec<_> = ytd_files
+            .par_iter()
+            .filter_map(|file| {
+                let names = Resource::dictionary_names(&file.path()).ok()?;
                 let name = file.file_name().to_string_lossy().into_owned();
-                for key in names {
-                    index.entry(key).or_insert_with(|| name.clone());
-                }
+                Some((name, names))
+            })
+            .collect();
+        let mut index = BTreeMap::new();
+        for (name, names) in scanned {
+            for key in names {
+                index.entry(key).or_insert_with(|| name.clone());
             }
         }
         use std::io::Write;
@@ -267,6 +275,16 @@ impl Mesh {
         dictionary: Option<&str>,
         library: Option<&Path>,
     ) -> Result<Self> {
+        Self::load_for_viewport(path, requested, texture_budget, dictionary, library, 4096)
+    }
+    pub fn load_for_viewport(
+        path: &Path,
+        requested: usize,
+        texture_budget: usize,
+        dictionary: Option<&str>,
+        library: Option<&Path>,
+        max_side: usize,
+    ) -> Result<Self> {
         ensure!(
             path.extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("ydr")),
@@ -276,7 +294,7 @@ impl Mesh {
         let (data, system) = resource.buffers();
         let mut mesh = Mesh::parse(Buffers(data, system), requested)?;
         let mut remaining = texture_budget;
-        mesh.collect_maps(&resource, &mut remaining);
+        mesh.collect_maps(&resource, &mut remaining, max_side);
         drop(resource);
         let stem = path
             .file_stem()
@@ -321,7 +339,7 @@ impl Mesh {
                 continue;
             }
             if let Ok(dict) = Resource::load(&file) {
-                mesh.collect_maps(&dict, &mut remaining);
+                mesh.collect_maps(&dict, &mut remaining, max_side);
             }
         }
         // A shared map is safe to infer only when exactly one sibling supplies it.
@@ -348,12 +366,19 @@ impl Mesh {
                 .take(257)
                 .collect::<Vec<_>>();
             if siblings.len() <= 256 {
-                for entry in siblings {
-                    if let Ok(names) = Resource::dictionary_names(&entry.path()) {
-                        for name in names {
-                            if let Some(matches) = wanted.get_mut(&name) {
-                                matches.push(entry.path());
-                            }
+                use rayon::prelude::*;
+                let scanned: Vec<_> = siblings
+                    .par_iter()
+                    .filter_map(|entry| {
+                        let p = entry.path();
+                        let names = Resource::dictionary_names(&p).ok()?;
+                        Some((p, names))
+                    })
+                    .collect();
+                for (p, names) in scanned {
+                    for name in names {
+                        if let Some(matches) = wanted.get_mut(&name) {
+                            matches.push(p.clone());
                         }
                     }
                 }
@@ -366,7 +391,7 @@ impl Mesh {
                         for (i, name) in dict.texture_names().enumerate() {
                             let key = name.to_ascii_lowercase();
                             if wanted.get(&key).is_some_and(|sources| sources.len() == 1) {
-                                mesh.collect_map(&dict, i, key, &mut remaining);
+                                mesh.collect_map(&dict, i, key, &mut remaining, max_side);
                             }
                         }
                     }
@@ -399,7 +424,7 @@ impl Mesh {
                             && !path.is_symlink()
                             && let Ok(dict) = Resource::load(&path)
                         {
-                            mesh.collect_maps(&dict, &mut remaining);
+                            mesh.collect_maps(&dict, &mut remaining, max_side);
                         }
                     }
                 }
@@ -410,25 +435,35 @@ impl Mesh {
             let mut candidates = std::fs::read_dir(dir)?
                 .flatten()
                 .take(2048)
+                .filter(|file| {
+                    file.file_type().is_ok_and(|t| t.is_file())
+                        && file
+                            .path()
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("ytd"))
+                        && !visited.contains(&file.path())
+                })
                 .collect::<Vec<_>>();
             candidates.sort_by_key(|e| e.file_name());
-            for file in candidates {
-                if !file.file_type().is_ok_and(|t| t.is_file())
-                    || !file
-                        .path()
-                        .extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("ytd"))
-                    || visited.contains(&file.path())
-                {
-                    continue;
-                }
-                if let Ok(names) = Resource::dictionary_names(&file.path())
-                    && names
+            use rayon::prelude::*;
+            let matching: Vec<_> = candidates
+                .par_iter()
+                .filter_map(|file| {
+                    let p = file.path();
+                    let names = Resource::dictionary_names(&p).ok()?;
+                    if names
                         .iter()
                         .any(|n| wanted.contains_key(n) && !mesh.textures.contains_key(n))
-                    && let Ok(dict) = Resource::load(&file.path())
-                {
-                    mesh.collect_maps(&dict, &mut remaining);
+                    {
+                        Some(p)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for p in matching {
+                if let Ok(dict) = Resource::load(&p) {
+                    mesh.collect_maps(&dict, &mut remaining, max_side);
                 }
                 if wanted.keys().all(|n| mesh.textures.contains_key(n)) {
                     break;
@@ -437,7 +472,7 @@ impl Mesh {
         }
         Ok(mesh)
     }
-    fn collect_maps(&mut self, dict: &Resource, remaining: &mut usize) {
+    fn collect_maps(&mut self, dict: &Resource, remaining: &mut usize, max_side: usize) {
         for (i, name) in dict.texture_names().enumerate() {
             let key = name.to_ascii_lowercase();
             if self.textures.contains_key(&key) {
@@ -452,15 +487,22 @@ impl Mesh {
             if !self.materials.iter().any(|m| m.maps.contains(&key)) {
                 continue;
             }
-            self.collect_map(dict, i, key, remaining);
+            self.collect_map(dict, i, key, remaining, max_side);
         }
     }
-    fn collect_map(&mut self, dict: &Resource, i: usize, key: String, remaining: &mut usize) {
+    fn collect_map(
+        &mut self,
+        dict: &Resource,
+        i: usize,
+        key: String,
+        remaining: &mut usize,
+        max_side: usize,
+    ) {
         let limit = ((*remaining / 4) as f64).sqrt() as usize;
         if limit < 4 {
             return;
         }
-        if let Ok(img) = dict.decode(i, limit.min(4096))
+        if let Ok(img) = dict.decode_map(i, limit.min(max_side.clamp(4, 4096)))
             && img.pixels.len() <= *remaining
         {
             *remaining -= img.pixels.len();
@@ -561,6 +603,10 @@ impl Mesh {
                     None
                 };
                 let palette_size = if skin { b.short(geometry + 114)? } else { 0 };
+                mesh.influences.reserve(count);
+                mesh.normals.reserve(count);
+                mesh.vertices.reserve(count);
+                mesh.triangles.reserve(indices / 3);
                 for v in 0..count {
                     let p = vertices + v * stride;
                     let mut influence = [(0, 0); 4];
@@ -694,6 +740,7 @@ impl Mesh {
                 if det.abs() < 0.0001 {
                     continue;
                 }
+                let inv_det = 1.0 / det;
                 budget = budget
                     .checked_sub(xr.len() * yr.len())
                     .context("Preview too complex at this zoom")?;
@@ -706,8 +753,8 @@ impl Mesh {
                     for x in xr.clone() {
                         let dx = x as f32 + 0.5 - a[0];
                         let dy = y as f32 + 0.5 - a[1];
-                        let u = (dx * ac[1] - dy * ac[0]) / det;
-                        let v = (dy * ab[0] - dx * ab[1]) / det;
+                        let u = (dx * ac[1] - dy * ac[0]) * inv_det;
+                        let v = (dy * ab[0] - dx * ab[1]) * inv_det;
                         if u < 0. || v < 0. || u + v > 1. {
                             continue;
                         }
@@ -720,7 +767,8 @@ impl Mesh {
                         depth[pos] = z;
                         let color = if let Some(tex) = texture {
                             let coord = |k, n: usize| {
-                                ((interpolate(k).rem_euclid(1.) * n as f32) as usize).min(n - 1)
+                                let t = interpolate(k);
+                                (((t - t.floor()) * n as f32) as usize).min(n - 1)
                             };
                             let p = (coord(4, tex.height) * tex.width + coord(3, tex.width)) * 4;
                             &tex.pixels[p..p + 3]

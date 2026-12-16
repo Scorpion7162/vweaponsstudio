@@ -416,12 +416,17 @@ impl Editor {
                             .py_1()
                             .text_size(px(14.))
                             .child(field_label(field))
-                            .when(self.advanced, |label| {
-                                label.tooltip({
-                                    let tag = format!("<{field}>");
-                                    move |_, cx| cx.new(|_| FullValueTooltip(tag.clone())).into()
-                                })
-                            }),
+                            .tooltip({
+ let help=match field {
+ "Name"=>"Unique game identifier. Other resources use it to reference this entry.",
+ "HumanNameHash"=>"Localization key used to look up the display name.",
+ "Model"=>"Model basename without the .ydr extension.",
+ "Audio"=>"Audio preset used in game. None leaves it unset.",
+ _=>"Click the value to edit. Tab moves between fields. Escape cancels.",
+ };
+ let tag=format!("{help}  <{field}>");
+ move|_,cx|cx.new(|_|FullValueTooltip(tag.clone())).into()
+ }),
                     )
                     .child(inputs),
             );

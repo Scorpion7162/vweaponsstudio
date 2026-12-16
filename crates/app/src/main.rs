@@ -5,10 +5,12 @@ use std::path::PathBuf;
 use vweapons_core::{BuildOptions, ExportGuide, MetaFile, Node, WeaponPackProject, WeaponTemplate};
 
 mod diagnostics;
+mod environment;
 mod history;
 mod icons;
 mod mcp;
 mod preferences;
+mod project_tools;
 mod updates;
 mod visual;
 #[cfg(windows)]
@@ -64,6 +66,7 @@ enum JobResult {
         bool,
         bool,
     ),
+    Conflict(PathBuf, ProjectSnapshot),
     UnchangedSave,
     Exported(PathBuf, ExportGuide),
     Textures(Vec<vweapons_core::TextureInfo>),
@@ -71,6 +74,7 @@ enum JobResult {
     Resources(Vec<PathBuf>),
 }
 struct RecentProject {
+    thumbnail: Option<std::sync::Arc<RenderImage>>,
     folder: PathBuf,
     name: String,
     weapon_count: Option<usize>,
@@ -158,6 +162,8 @@ struct Editor {
     advanced: bool,
     open_sections: std::collections::HashSet<workbench::Section>,
     panes: workbench::Panes,
+    tools: workbench::Tools,
+    stamp: project_tools::Stamp,
 
     diagnostics: Vec<String>,
     files: std::collections::BTreeMap<String, String>,
@@ -193,6 +199,7 @@ impl Editor {
                         .and_then(|metadata| metadata.modified())
                         .ok();
                     RecentProject {
+                        thumbnail: visual::thumbnail(&folder),
                         folder,
                         name,
                         weapon_count,
@@ -228,6 +235,8 @@ impl Editor {
         self.history = Default::default();
         self.history.record(&snapshot);
         self.history.saved = Some(snapshot.clone());
+        self.stamp = project_tools::stamp(&folder);
+        self.tools.remember(&folder, &snapshot.name);
         self.project = Some((folder, snapshot));
         self.visual = None;
         self.summary = Default::default();
@@ -332,6 +341,7 @@ impl Editor {
                 dialog.pick_files()
             },
             |editor, files| {
+                let expected = editor.stamp;
                 let retain = editor.backup_retention();
                 let (folder, project) = editor.project.as_mut().context("Open a project first")?;
                 let mut updated = project.clone();
@@ -352,6 +362,7 @@ impl Editor {
                         }
                     }
                     updated.compile()?;
+                    project_tools::check(&folder, expected)?;
                     updated.autosave(&folder, retain)?;
                     let message = "Metadata added".into();
                     Ok(JobResult::Updated(updated, message, retain > 0))
@@ -371,15 +382,18 @@ impl Editor {
                 dialog.pick_files()
             },
             |editor, files| {
+                let expected = editor.stamp;
                 let retain = editor.backup_retention();
                 let (folder, project) = editor.project.as_mut().context("Open a project first")?;
                 let mut updated = project.clone();
                 let folder = folder.clone();
                 editor.status = "Updating project…".into();
                 editor.job = Some(Box::new(move || {
+                    project_tools::check(&folder, expected)?;
                     for path in files {
                         updated.add_asset(&folder, &path)?;
                     }
+                    project_tools::check(&folder, expected)?;
                     updated.autosave(&folder, retain)?;
                     let message = format!("{} streaming assets", updated.assets.len());
                     Ok(JobResult::Updated(updated, message, retain > 0))
@@ -481,7 +495,7 @@ impl Editor {
         return self.dialog_job(move || {
             let dialog = preferences
                 .project_dialog()
-                .add_filter("Project JSON", &["json"]);
+                .add_filter("Studio project", &["vws", "json"]);
             #[cfg(test)]
             let dialog = windows_ui::preset(dialog);
             let Some(path) = dialog.pick_file() else {
@@ -495,7 +509,7 @@ impl Editor {
             if let Some(path) = self
                 .preferences
                 .project_dialog()
-                .add_filter("Project JSON", &["json"])
+                .add_filter("Studio project", &["vws", "json"])
                 .pick_file()
             {
                 let folder = path.parent().context("Missing project folder")?.to_owned();
@@ -593,6 +607,9 @@ impl Editor {
         } else if path
             .file_name()
             .is_some_and(|name| name.eq_ignore_ascii_case("project.json"))
+            || path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("vws"))
         {
             let folder = path.parent().context("Missing project folder")?.to_owned();
             self.queue_open(folder);
@@ -666,7 +683,7 @@ impl Editor {
 
     fn confirm_update(&mut self, path: PathBuf) -> Result<()> {
         self.pick(move ||{
-            let message=format!("Replace generated content at {} with the current project and export options? Files removed from the project will be removed from the export.",path.display());
+            let message=format!("Replace generated content at {} with the current project and export options? A copy of the previous resource will be kept in the project’s .export-history folder.",path.display());
             let confirmed=rfd::MessageDialog::new()
                 .set_title("Update managed resource")
                 .set_description(message)
@@ -847,14 +864,17 @@ impl Editor {
                 .then_some(stem.to_owned())
             })
             .context("Choose the main .ydr model first")?;
+        let expected = self.stamp;
         let retain = self.backup_retention();
         self.job = Some(Box::new(move || {
+            project_tools::check(&folder, expected)?;
             let mut assets = Vec::new();
             for file in files {
                 assets.push(updated.add_asset(&folder, &file)?);
             }
             updated.add_base_weapon(&id, archetype, Some(base), &model, assets)?;
             updated.compile()?;
+            project_tools::check(&folder, expected)?;
             updated.autosave(&folder, retain)?;
             let index = updated.weapons.len() - 1;
             Ok(JobResult::Added(updated, index, retain > 0))
@@ -1056,11 +1076,17 @@ impl Editor {
                 let (folder, project) = (folder.clone(), project.clone());
                 editor.job = Some(Box::new(move || {
                     project.replace_asset(&folder, &name, &source)?;
-                    Ok(JobResult::Updated(
-                        project,
-                        format!("Replaced {name}"),
-                        false,
-                    ))
+                    Ok(JobResult::DialogCompleted(Box::new(move |e| {
+                        let model = e.viewer().map(|v| v.path.clone());
+                        e.status = format!("Replaced {name}");
+                        e.refresh_pending = true;
+                        if let Some(model) =
+                            model.and_then(|p| p.file_name()?.to_str().map(str::to_owned))
+                        {
+                            e.preview_asset(model, None)?;
+                        }
+                        Ok(())
+                    })))
                 }));
                 Ok(())
             },
@@ -1231,6 +1257,21 @@ impl Editor {
         if (self.stat_drag.is_some() || self.scrub.is_some()) && key.key != "escape" {
             return;
         }
+        if shortcut_modifier(&key.modifiers)
+            && key.key == "k"
+            && !self.busy
+            && self.weapon_draft.is_none()
+        {
+            let result = self.open_commands();
+            self.report(result, cx);
+            return;
+        }
+        if self.tools.palette && key.key == "escape" {
+            self.tools.palette = false;
+            self.input = None;
+            cx.notify();
+            return;
+        }
         if self.input_key(key, window, cx) {
             return;
         }
@@ -1374,14 +1415,18 @@ impl Editor {
         let job = if self.save_pending || self.refresh_pending {
             let refresh = std::mem::take(&mut self.refresh_pending);
             let save = !delayed && std::mem::take(&mut self.save_pending);
+            let expected = self.stamp;
             let retain = self.backup_retention();
             let Some((folder, project)) = self.project.clone() else {
                 return;
             };
             let cached = (!refresh && !delayed).then(|| self.summary.clone());
             Box::new(move || {
-                if delayed {
-                    project.save(&folder.join(".recovery"))?;
+                if (save || delayed)
+                    && let Some(path) =
+                        project_tools::protect_checkpoint(&folder, expected, &project, delayed)?
+                {
+                    return Ok(JobResult::Conflict(path, project));
                 }
                 let changed = save && project.autosave(&folder, retain)?;
                 if save {
@@ -1459,6 +1504,20 @@ impl Editor {
                     editor.progress = None;
                 }
                 editor.transferring = false;
+                if let Ok(JobResult::Conflict(path, snapshot)) = &result {
+                    if editor.project.as_ref().is_some_and(|(_,current)|std::sync::Arc::ptr_eq(&current.0,&snapshot.0)){
+                        editor.save_pending=false;
+                        editor.autosave_timer.take();
+                    }
+                    editor.job = None;
+                    editor.progress = None;
+                    editor.set_error(format!(
+                        "Project changed outside Studio. Your edits were saved to {}. Reopen the project and use Restore backup to recover them.",
+                        path.display()
+                    ));
+                    cx.notify();
+                    return;
+                }
                 if let Some(snapshot) = saving {
                     if let Err(error) = &result {
                         editor.job = None;
@@ -1475,6 +1534,10 @@ impl Editor {
                     {
                         editor.error_notice = None;
                     }
+                    editor.stamp = editor
+                        .project
+                        .as_ref()
+                        .and_then(|(folder, _)| project_tools::stamp(folder));
                     editor.history.saved = Some(snapshot);
                 }
                 match result {
@@ -1489,11 +1552,27 @@ impl Editor {
                     }
                     Ok(JobResult::Recovered(folder, saved, snapshot)) => {
                         editor.install(folder, saved);
-                        if let Some((_, p)) = &mut editor.project {
-                            *p = snapshot;
+                        let result = editor.pick(
+                            || {
+                                let answer = rfd::MessageDialog::new()
+                                    .set_title("Recover interrupted edits")
+                                    .set_description("Restore the newer recovery copy? Choose No to keep the saved project.")
+                                    .set_buttons(rfd::MessageButtons::YesNo)
+                                    .show();
+                                (answer == rfd::MessageDialogResult::Yes).then_some(())
+                            },
+                            move |e, ()| {
+                                if let Some((_, p)) = &mut e.project {
+                                    *p = snapshot;
+                                }
+                                e.reset_after_history();
+                                e.status = "Recovered interrupted edits. Undo to revert.".into();
+                                Ok(())
+                            },
+                        );
+                        if let Err(err) = result {
+                            editor.set_error(err.to_string());
                         }
-                        editor.reset_after_history();
-                        editor.status = "Recovered interrupted edits. Undo to revert.".into();
                     }
                     Ok(JobResult::Restore(project)) => {
                         if let Some((_, p)) = &mut editor.project {
@@ -1526,6 +1605,7 @@ impl Editor {
                             editor.status = "Project saved".into();
                         }
                     }
+                    Ok(JobResult::Conflict(..)) => unreachable!(),
                     Ok(JobResult::UnchangedSave) => {
                         if !editor.save_pending {
                             editor.dirty_entries.clear();
@@ -1545,7 +1625,8 @@ impl Editor {
                         if backed_up {
                             editor.last_backup = Some(std::time::Instant::now());
                         }
-                        if let Some((_, current)) = &mut editor.project {
+                        if let Some((folder, current)) = &mut editor.project {
+                            editor.stamp = project_tools::stamp(folder);
                             editor.history.saved = Some(project.clone());
                             *current = project;
                             editor.render_cache.clear();
@@ -1560,7 +1641,8 @@ impl Editor {
                         if backed_up {
                             editor.last_backup = Some(std::time::Instant::now());
                         }
-                        if let Some((_, current)) = &mut editor.project {
+                        if let Some((folder, current)) = &mut editor.project {
+                            editor.stamp = project_tools::stamp(folder);
                             editor.history.saved = Some(project.clone());
                             *current = project;
                             editor.render_cache.clear();
@@ -1780,9 +1862,11 @@ fn launch(startup: Option<PathBuf>) -> Result<()> {
                         }
                     })
                     .detach();
+                    let prefs = Preferences::load();
                     let mut editor = Editor {
                         focus,
-                        preferences: Preferences::load(),
+                        panes: workbench::Panes::load(&prefs),
+                        preferences: prefs,
                         input: None,
                         error_notice: None,
                         navigation: Default::default(),
@@ -1842,7 +1926,8 @@ fn launch(startup: Option<PathBuf>) -> Result<()> {
                         project: None,
                         advanced: false,
                         open_sections: workbench::Section::defaults(),
-                        panes: Default::default(),
+                        tools: Default::default(),
+                        stamp: None,
 
                         diagnostics: Vec::new(),
                         files: Default::default(),

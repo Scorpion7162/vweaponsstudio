@@ -93,12 +93,29 @@ fn gpu_controls_and_readback() -> Result<()> {
             .iter()
             .any(|p| p[0] > 120 && p[1] < 90)
     );
+    let mut hdr = [[0.; 4]; 9];
+    hdr[0] = [0., 0., 0., 1.];
+    o.environment = Some(hdr);
+    assert_ne!(lit, draw(&o)?);
+    o.environment = None;
+    o.azimuth = 2;
+    assert_ne!(lit, draw(&o)?);
+    o.azimuth = 0;
+    o.intensity = 0;
+    assert_ne!(lit, draw(&o)?);
+    o.intensity = 100;
+    o.background = 4;
+    let clear = draw(&o)?;
+    assert!(clear.as_chunks::<4>().0.iter().any(|p| p[3] == 0));
+    assert!(clear.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+    o.background = 0;
+    assert_eq!(lit, draw(&o)?);
     for preset in [1, 2] {
         o.preset = preset;
         assert_ne!(lit, draw(&o)?);
     }
     o.preset = 0;
-    for i in 1..5 {
+    for i in 1..9 {
         o.channel = i;
         assert_ne!(lit, draw(&o)?);
     }
@@ -398,5 +415,44 @@ fn native_display_rows_and_1440p_latency() -> Result<()> {
         "1440p worker including IPC, 120 frames: median {:?}, p95 {:?}",
         times[60], times[113]
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a graphics adapter"]
+fn tiled_export_matches_full_frame() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    common::preview_assets(dir.path(), false)?;
+    let path = dir.path().join("sample.ydr");
+    let mut engine = Engine::default();
+    for transparent in [false, true] {
+        let mut opts = Options {
+            size: [640, 360],
+            yaw: 0.18,
+            pan: [0.08, -0.09],
+            background: if transparent { 4 } else { 0 },
+            aa: !transparent,
+            ..Default::default()
+        };
+        let (report, full) = engine.render(path.clone(), &opts)?;
+        assert!(!report.device.starts_with("CPU"), "{}", report.device);
+        let mut tiles = Vec::new();
+        opts.size[1] = 24;
+        for i in 0..15 {
+            opts.strip = Some([i, 15]);
+            let (info, frame) = engine.render(path.clone(), &opts)?;
+            assert!(info.memory < report.memory);
+            tiles.extend(frame.pixels);
+        }
+        assert_eq!(tiles.len(), full.pixels.len());
+        let different = tiles
+            .iter()
+            .zip(&full.pixels)
+            .filter(|(a, b)| a.abs_diff(**b) > 1)
+            .count();
+        assert!(different < 16, "{different} changed bytes");
+        opts.strip = Some([15, 15]);
+        assert!(engine.render(path.clone(), &opts).is_err());
+    }
     Ok(())
 }

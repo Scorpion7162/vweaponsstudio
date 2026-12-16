@@ -2,6 +2,14 @@ use super::*;
 impl Editor {
     pub(in crate::workbench) fn settings_page(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let prefs = &self.preferences;
+        let query = self.tools.settings.trim().to_lowercase();
+        let sections = [
+            "appearance theme accent compact dark light black",
+            "external tools paths codewalker fxserver projects server",
+            "mcp automation port autosave backup",
+            "weapon defaults prefix author textures",
+        ]
+        .map(|terms| query.split_whitespace().all(|q| terms.contains(q)));
         let appearance = card()
             .flex()
             .flex_col()
@@ -196,10 +204,20 @@ impl Editor {
                         )),
                     )
                     .child(page_title("Settings"))
-                    .child(appearance)
-                    .child(paths)
-                    .child(automation)
-                    .child(defaults)
+                    .child(self.text_input(
+                        "settings-query",
+                        Target::SettingsQuery,
+                        self.tools.settings.clone(),
+                        "Search settings…",
+                        cx,
+                    ))
+                    .when(!sections.contains(&true), |d| {
+                        d.child("No matching settings")
+                    })
+                    .when(sections[0], |d| d.child(appearance))
+                    .when(sections[1], |d| d.child(paths))
+                    .when(sections[2], |d| d.child(automation))
+                    .when(sections[3], |d| d.child(defaults))
                     .child(
                         div()
                             .text_color(rgb(theme_color(MUTED)))
