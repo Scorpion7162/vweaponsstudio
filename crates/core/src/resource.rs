@@ -905,6 +905,38 @@ impl WeaponPackProject {
         let (files, guide) = self.export_files(name, true, &options)?;
         progress.begin(files.len() + self.assets.len());
         let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+        // Reserve storage without extending the logical file. A failed hint
+        // leaves normal streaming writes in charge of reporting disk errors.
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_ALLOCATION_INFO, FileAllocationInfo, SetFileInformationByHandle,
+            };
+            let mut bytes = 0i64;
+            for asset in &self.assets {
+                progress.check()?;
+                asset_name(asset)?;
+                let size = fs::metadata(project_folder.join("assets").join(asset))?.len();
+                bytes = bytes
+                    .checked_add(i64::try_from(size)?)
+                    .context("ZIP too large")?;
+            }
+            if bytes >= 64 * 1024 * 1024 {
+                let info = FILE_ALLOCATION_INFO {
+                    AllocationSize: bytes,
+                };
+                // SAFETY: the staged handle and typed input remain live for this call.
+                unsafe {
+                    SetFileInformationByHandle(
+                        staged.as_file().as_raw_handle(),
+                        FileAllocationInfo,
+                        std::ptr::from_ref(&info).cast(),
+                        std::mem::size_of_val(&info) as u32,
+                    );
+                }
+            }
+        }
         let mut zip = zip::ZipWriter::new(std::io::BufWriter::with_capacity(
             128 * 1024,
             staged.as_file_mut(),
@@ -923,7 +955,7 @@ impl WeaponPackProject {
             let (recycle, free) = sync_channel(3);
             let (send, ready) = sync_channel(3);
             for _ in 0..3 {
-                recycle.send(vec![0u8; 512 * 1024])?;
+                recycle.send(vec![0u8; 2 * 1024 * 1024])?;
             }
             let reader = scope.spawn(move || -> Result<()> {
                 for asset in &self.assets {

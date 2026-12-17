@@ -403,8 +403,8 @@ fn zip_keeps_asset_boundaries_and_aborts_on_missing_input() -> Result<()> {
     p.save(root)?;
     let files = [
         ("a.ytd", vec![]),
-        ("b.ydr", vec![17; 512 * 1024]),
-        ("c.ytd", vec![42; 2 * 1024 * 1024 + 13]),
+        ("b.ydr", vec![17; 2 * 1024 * 1024]),
+        ("c.ytd", vec![42; 4 * 1024 * 1024 + 13]),
         ("d.ytd", vec![7]),
     ];
     for (name, bytes) in &files {
