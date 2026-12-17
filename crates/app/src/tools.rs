@@ -43,6 +43,7 @@ impl Editor {
                 ("Compare with file…", Self::compare_file),
                 ("Export to FXServer", Self::export_to_fxserver),
                 ("Open asset folder", Self::open_asset_folder),
+                #[cfg(windows)]
                 ("Open in CodeWalker", Self::open_codewalker),
             ]);
         }

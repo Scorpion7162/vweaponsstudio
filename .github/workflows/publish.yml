@@ -1,0 +1,76 @@
+name: Publish verified downloads
+
+on:
+  workflow_call:
+    inputs:
+      platform:
+        type: string
+        required: true
+
+permissions:
+  contents: write
+
+# Serialize release creation, while allowing either platform to finish first.
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: vweapons-studio-${{ inputs.platform }}-*
+          path: dist
+          merge-multiple: true
+      - name: Verify and publish platform assets
+        working-directory: dist
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PLATFORM: ${{ inputs.platform }}
+        run: |
+          set -euo pipefail
+          tag=$GITHUB_REF_NAME
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          base="vweapons-studio-$tag"
+          case "$PLATFORM" in
+            windows)
+              files=("$base-windows-x64-setup.exe" "$base-windows-x64.exe")
+              sums=SHA256SUMS.txt
+              sha256sum --check --strict "$sums"
+              ;;
+            macos)
+              files=("$base-macos-arm64.dmg" "$base-macos-x86_64.dmg")
+              sums=SHA256SUMS-macos.txt
+              ;;
+            *) exit 1 ;;
+          esac
+          for file in "${files[@]}"; do test -s "$file"; done
+          sha256sum "${files[@]}" > "$sums"
+          files+=("$sums")
+          if gh release view "$tag" --json assets --jq '.assets[] | [.name, .digest] | @tsv' > ../published; then
+            missing=()
+            for file in "${files[@]}"; do
+              if ! grep -Fq "$file"$'\t' ../published; then missing+=("$file"); fi
+            done
+            if (( ${#missing[@]} )); then
+              # Never pair rebuilt checksums with a different published binary.
+              for file in "${files[@]}"; do
+                digest=$(awk -v name="$file" '$1 == name {print $2}' ../published)
+                if [[ -n "$digest" && "$digest" != "sha256:$(sha256sum "$file" | cut -d' ' -f1)" ]]; then
+                  echo "::error::Existing $file differs from this build"
+                  exit 1
+                fi
+              done
+              gh release upload "$tag" "${missing[@]}"
+            fi
+          else
+            gh release create "$tag" "${files[@]}" --verify-tag --generate-notes \
+              --notes 'Windows users can choose the setup executable or the portable executable. macOS images are ad hoc signed and not notarized. Downloads appear as each platform passes verification.'
+          fi
+          gh release view "$tag" --json assets --jq '.assets[].name' > ../published
+          for file in "${files[@]}"; do grep -Fxq "$file" ../published; done
