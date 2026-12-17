@@ -297,19 +297,74 @@ fn text(tag: &str, value: &str) -> Node {
 
 fn value(tag: &str, value: impl ToString) -> Node {
     let mut node = Node::new(tag);
-    node.attributes.push(("value".into(), value.to_string()));
+    node.attributes = vec![("value".into(), value.to_string())];
     node
 }
 
 fn block(tag: &str, children: Vec<Node>) -> Node {
     let mut node = Node::new(tag);
-    node.children = children;
+    node.children = children.into();
     node
 }
 
 impl WeaponPackProject {
+    fn append_generated(&mut self, mut file: MetaFile) {
+        // Keep imported ranges intact. Only coalesce matching single-branch containers.
+        let depth = match file.kind {
+            MetaKind::Archetypes => 1,
+            MetaKind::Animations | MetaKind::Weapons => 3,
+            _ => unreachable!(),
+        };
+        let imported = self.source_layout.as_ref().map_or(0, Vec::len);
+        if let Some(existing) = self
+            .metadata
+            .iter_mut()
+            .skip(imported)
+            .rev()
+            .find(|f| f.kind == file.kind)
+        {
+            let mut target = &mut existing.root;
+            let mut source = &mut file.root;
+            for _ in 0..depth {
+                if target.tag != source.tag
+                    || target.attributes != source.attributes
+                    || target.text != source.text
+                    || target.children.len() != 1
+                {
+                    self.metadata.push(file);
+                    return;
+                }
+                target = &mut target.children[0];
+                source = &mut source.children[0];
+            }
+            if target.tag == source.tag
+                && target.attributes == source.attributes
+                && target.text == source.text
+                && match file.kind {
+                    // The caller has already checked model names.
+                    MetaKind::Archetypes => true,
+                    MetaKind::Weapons => {
+                        let entry = source.children[0].field("Entry");
+                        !target
+                            .children
+                            .iter()
+                            .any(|old| old.field("Entry") == entry)
+                    }
+                    _ => {
+                        let key = source.children[0].attr("key");
+                        !target.children.iter().any(|old| old.attr("key") == key)
+                    }
+                }
+            {
+                target.children.append(&mut source.children);
+                return;
+            }
+        }
+        self.metadata.push(file);
+    }
+
     fn add_weapon_slot(&mut self, id: &str) {
-        self.metadata.push(MetaFile {
+        self.append_generated(MetaFile {
             kind: MetaKind::Weapons,
             root: block(
                 "CWeaponInfoBlob",
@@ -389,9 +444,10 @@ impl WeaponPackProject {
                     .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_'),
             "Use a unique WEAPON_ ID with uppercase letters, digits, or underscores."
         );
+        let id_hash = hash_name(id);
         ensure!(
             !self.weapons.iter().enumerate().any(|(index, entry)| {
-                Some(index) != skip && hash_name(entry.info.field("Name")) == hash_name(id)
+                Some(index) != skip && hash_name(entry.info.field("Name")) == id_hash
             }),
             "That weapon ID is already in use."
         );
@@ -475,10 +531,10 @@ impl WeaponPackProject {
             .unwrap_or(model)
             .to_owned();
         let mut aiming_info = Node::new("AimingInfo");
-        aiming_info.attributes.push(("ref".into(), aiming.into()));
+        aiming_info.attributes = vec![("ref".into(), aiming.into())];
         let mut ammo_info = Node::new("AmmoInfo");
         if !ammo.is_empty() {
-            ammo_info.attributes.push(("ref".into(), ammo.into()));
+            ammo_info.attributes = vec![("ref".into(), ammo.into())];
         }
         let mut info = block(
             "Item",
@@ -525,7 +581,7 @@ impl WeaponPackProject {
                 Node::new("AttachPoints"),
             ],
         );
-        info.attributes.push(("type".into(), "CWeaponInfo".into()));
+        info.attributes = vec![("type".into(), "CWeaponInfo".into())];
         if base.is_some() {
             info.children.extend([
                 value("HeadShotDamageModifierPlayer", headshot),
@@ -573,7 +629,7 @@ impl WeaponPackProject {
                     })
             })
         {
-            self.metadata.push(MetaFile {
+            self.append_generated(MetaFile {
                 kind: MetaKind::Archetypes,
                 root: block(
                     "CWeaponModelInfo__InitDataList",
@@ -631,7 +687,7 @@ impl WeaponPackProject {
         default_set
             .attributes
             .push(("key".into(), "Default".into()));
-        self.metadata.push(MetaFile {
+        self.append_generated(MetaFile {
             kind: MetaKind::Animations,
             root: block(
                 "CWeaponAnimationsSets",

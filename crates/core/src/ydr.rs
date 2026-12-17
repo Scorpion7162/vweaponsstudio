@@ -6,7 +6,29 @@ use std::{
 };
 
 pub fn has_embedded_textures(path: &Path) -> io::Result<bool> {
-    inspect(BufReader::new(File::open(path)?))
+    use std::{
+        collections::HashMap,
+        sync::{LazyLock, Mutex},
+    };
+    type Cache = HashMap<std::path::PathBuf, (std::time::SystemTime, u64, bool)>;
+    static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
+    let meta = path.metadata()?;
+    let Ok(time) = meta.modified() else {
+        return inspect(BufReader::new(File::open(path)?));
+    };
+    if let Some(&(mtime, len, value)) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(path)
+        && mtime == time
+        && len == meta.len()
+    {
+        return Ok(value);
+    }
+    let value = inspect(BufReader::new(File::open(path)?))?;
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 4096 {
+        cache.clear();
+    }
+    cache.insert(path.to_owned(), (time, meta.len(), value));
+    Ok(value)
 }
 
 fn invalid() -> io::Error {

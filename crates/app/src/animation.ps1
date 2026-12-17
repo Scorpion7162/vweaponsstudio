@@ -4,6 +4,7 @@ $bytes=[IO.File]::ReadAllBytes($env:VWS_CLIP)
 $file=[CodeWalker.GameFiles.RpfFile].GetMethod('GetResourceFile').MakeGenericMethod([CodeWalker.GameFiles.YcdFile]).Invoke($null,@(,$bytes))
 $tags=@{}
 foreach($id in $env:VWS_TAGS.Split(',')) { $tags[[int]$id]=$true }
+$writer=[IO.BinaryWriter]::new([IO.BufferedStream]::new([Console]::OpenStandardOutput()))
 $limit=120000
 foreach ($entry in $file.AnimMapEntries) {
     $anim=$entry.Animation
@@ -16,17 +17,22 @@ foreach ($entry in $file.AnimMapEntries) {
     $count=[int][Math]::Ceiling(30.0*$anim.Duration)
     $limit-=$count*$selected.Length
     if ($limit -lt 0) { break }
-    $frames=New-Object Collections.ArrayList
+    $writer.Write([int]$count)
+    $writer.Write([int]$selected.Length)
     for ($f=0;$f -lt $count;$f++) {
         $at=$anim.GetFramePosition($f/30.0)
-        $frame=New-Object Collections.ArrayList
         foreach ($i in $selected) {
             $bone=$bones[$i]
             if ($bone.Track -eq 1) { $v=$anim.EvaluateQuaternion($at,$i,$true) }
             else { $v=$anim.EvaluateVector4($at,$i,$true) }
-            [void]$frame.Add(@($bone.BoneId,$bone.Track,@($v.X,$v.Y,$v.Z,$v.W)))
+            $writer.Write([uint16]$bone.BoneId)
+            $writer.Write([byte]$bone.Track)
+            $writer.Write([single]$v.X)
+            $writer.Write([single]$v.Y)
+            $writer.Write([single]$v.Z)
+            $writer.Write([single]$v.W)
         }
-        [void]$frames.Add($frame)
     }
-    ConvertTo-Json -InputObject $frames -Compress -Depth 6
 }
+
+$writer.Flush()

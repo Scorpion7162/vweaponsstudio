@@ -68,6 +68,7 @@ enum JobResult {
     ),
     Conflict(PathBuf, ProjectSnapshot),
     UnchangedSave,
+    CheckpointSaved(bool),
     Exported(PathBuf, ExportGuide),
     Textures(Vec<vweapons_core::TextureInfo>),
     TextureBatch(String),
@@ -130,7 +131,10 @@ struct Editor {
     dialogs: DialogState,
     textures: TextureState,
     focus: FocusHandle,
+    detected_paths: Option<std::sync::Arc<std::sync::OnceLock<[Option<PathBuf>; 3]>>>,
     preferences: Preferences,
+    preferences_dirty: bool,
+    preferences_writing: bool,
     error_notice: Option<String>,
     navigation: workbench::input::Navigation,
     input: Option<workbench::input::Session>,
@@ -150,7 +154,7 @@ struct Editor {
     render_cache: workbench::RenderCache,
     scrub: Option<Scrub>,
     refresh_pending: bool,
-    preview: Option<(Drawer, std::sync::Arc<Vec<String>>, usize)>,
+    preview: Option<(Drawer, std::sync::Arc<Vec<workbench::PreviewLine>>, usize)>,
     progress: Option<std::sync::Arc<vweapons_core::ExportProgress>>,
     summary: vweapons_core::ExportSummary,
     updates: updates::Updates,
@@ -182,7 +186,7 @@ impl Editor {
                 .into_iter()
                 .take(8)
                 .map(|folder| {
-                    let (name, weapon_count) = match WeaponPackProject::summary(&folder) {
+                    let (name, weapon_count) = match visual::recent_summary(&folder) {
                         Ok((name, count)) => (name, Some(count)),
                         Err(_) => (
                             folder
@@ -320,12 +324,7 @@ impl Editor {
         }
         #[cfg(not(windows))]
         {
-            match job()? {
-                JobResult::Opened(folder, project) => self.install(folder, project),
-                JobResult::DialogCompleted(apply) => apply(self)?,
-                JobResult::DialogCancelled => {}
-                _ => unreachable!("Unexpected project dialog result"),
-            }
+            self.job = Some(Box::new(job));
         }
         Ok(())
     }
@@ -469,7 +468,8 @@ impl Editor {
                 },
                 |editor, program| {
                     editor.preferences.codewalker = Some(program.clone());
-                    editor.preferences.save()?;
+                    editor.preferences_dirty = true;
+                    editor.detected_paths = None;
                     editor.launch_codewalker(program)
                 },
             );
@@ -489,34 +489,19 @@ impl Editor {
     }
     fn open(&mut self) -> Result<()> {
         self.before_switch()?;
-        #[cfg(windows)]
         let preferences = self.preferences.clone();
-        #[cfg(windows)]
-        return self.dialog_job(move || {
+        self.dialog_job(move || {
             let dialog = preferences
                 .project_dialog()
                 .add_filter("Studio project", &["vws", "json"]);
-            #[cfg(test)]
+            #[cfg(all(test, windows))]
             let dialog = windows_ui::preset(dialog);
             let Some(path) = dialog.pick_file() else {
                 return Ok(JobResult::DialogCancelled);
             };
             let folder = path.parent().context("Missing project folder")?.to_owned();
             history::open_project(folder)
-        });
-        #[cfg(not(windows))]
-        {
-            if let Some(path) = self
-                .preferences
-                .project_dialog()
-                .add_filter("Studio project", &["vws", "json"])
-                .pick_file()
-            {
-                let folder = path.parent().context("Missing project folder")?.to_owned();
-                self.queue_open(folder);
-            }
-            Ok(())
-        }
+        })
     }
 
     fn queue_open(&mut self, folder: PathBuf) {
@@ -767,10 +752,11 @@ impl Editor {
         } else {
             None
         };
-        preferences.save()?;
+        self.preferences_dirty = true;
         if !preferences.mcp_enabled || changed || server.is_some() {
             self.mcp_server = server;
         }
+        self.detected_paths = None;
         self.preferences = preferences;
         Ok(())
     }
@@ -1325,7 +1311,31 @@ impl Editor {
         self.report(result, cx);
     }
 
+    fn flush_preferences(&mut self, cx: &mut Context<Self>) {
+        if self.preferences_writing || !std::mem::take(&mut self.preferences_dirty) {
+            return;
+        }
+        self.preferences_writing = true;
+        let prefs = self.preferences.clone();
+        let save = cx.background_spawn(async move { prefs.save() });
+        cx.spawn(async move |this, cx| {
+            let result = save.await;
+            let _ = this.update(cx, |editor, cx| {
+                editor.preferences_writing = false;
+                if let Err(error) = result {
+                    editor.set_error(format!("Settings could not be saved: {error:#}"));
+                }
+                editor.flush_preferences(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
     fn can_close(&mut self, cx: &mut Context<Self>) -> bool {
+        self.flush_preferences(cx);
+        if self.preferences_writing {
+            return false;
+        }
         if let Err(error) = self.commit_input() {
             self.report(Err(error), cx);
             return false;
@@ -1420,6 +1430,13 @@ impl Editor {
             let Some((folder, project)) = self.project.clone() else {
                 return;
             };
+            let compiled = save
+                && !refresh
+                && self
+                    .history
+                    .checkpoint
+                    .as_ref()
+                    .is_some_and(|old| std::sync::Arc::ptr_eq(&old.0, &project.0));
             let cached = (!refresh && !delayed).then(|| self.summary.clone());
             Box::new(move || {
                 if (save || delayed)
@@ -1434,6 +1451,9 @@ impl Editor {
                 }
                 if !changed && !refresh {
                     return Ok(JobResult::UnchangedSave);
+                }
+                if compiled {
+                    return Ok(JobResult::CheckpointSaved(changed && retain > 0));
                 }
                 let mut diagnostics = project.validation_warnings(&folder);
                 let summary = cached
@@ -1499,7 +1519,7 @@ impl Editor {
         cx.spawn(async move |this, cx| {
             let result = handle.await;
             let _ = this.update(cx, |editor, cx| {
-                editor.busy = false;
+                editor.busy = false; if result.is_err() || saving.is_some() {editor.history.checkpoint=None;}
                 if editor.transferring {
                     editor.progress = None;
                 }
@@ -1582,7 +1602,7 @@ impl Editor {
                     }
                     Ok(JobResult::Changes(text)) => {
                         editor.panes.reveal(1);
-                        editor.dialogs.drawer = Some(Drawer::Changes(text));
+                        editor.dialogs.drawer = Some(Drawer::Changes(text.into()));
                         editor.preview = None;
                     }
                     Ok(JobResult::Saved(summary, files, diagnostics, save, backed_up)) => {
@@ -1601,11 +1621,18 @@ impl Editor {
                         editor.files = files;
                         editor.diagnostics = diagnostics;
                         editor.preview = None;
-                        if editor.status.starts_with("Saving") {
+                        if save && !editor.save_pending && editor.status.starts_with("Saving") {
                             editor.status = "Project saved".into();
                         }
                     }
                     Ok(JobResult::Conflict(..)) => unreachable!(),
+                    Ok(JobResult::CheckpointSaved(backed_up))=>{
+                        if backed_up {editor.last_backup=Some(std::time::Instant::now());}
+                        if !editor.save_pending {
+                            editor.dirty_entries.clear();
+                            editor.status="Project saved".into();
+                        }
+                    }
                     Ok(JobResult::UnchangedSave) => {
                         if !editor.save_pending {
                             editor.dirty_entries.clear();
@@ -1682,11 +1709,7 @@ impl Editor {
                             },
                         );
                         profiles.truncate(5);
-                        if let Err(err) = editor.preferences.save() {
-                            editor
-                                .status
-                                .push_str(&format!(" • Profile not saved: {err}"));
-                        }
+                        editor.preferences_dirty=true;
                         editor.dialogs.finished_export = Some((path, guide));
                         editor.dialogs.menu = Some(Menu::ExportFinished);
                     }
@@ -1704,7 +1727,7 @@ impl Editor {
         .detach();
     }
     fn set_error(&mut self, message: String) {
-        diagnostics::log_startup(&message);
+        diagnostics::log_error(&message);
         self.status.clone_from(&message);
         self.error_notice = Some(message);
     }
@@ -1866,7 +1889,10 @@ fn launch(startup: Option<PathBuf>) -> Result<()> {
                     let mut editor = Editor {
                         focus,
                         panes: workbench::Panes::load(&prefs),
+                        detected_paths: None,
                         preferences: prefs,
+                        preferences_dirty: false,
+                        preferences_writing: false,
                         input: None,
                         error_notice: None,
                         navigation: Default::default(),

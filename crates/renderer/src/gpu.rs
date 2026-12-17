@@ -7,7 +7,27 @@ use std::sync::{
 use wgpu::{self as w, util::DeviceExt};
 const COLOR: w::TextureFormat = w::TextureFormat::Rgba8UnormSrgb;
 const DEPTH: w::TextureFormat = w::TextureFormat::Depth32Float;
+fn texture_bytes(m: &Mesh) -> usize {
+    (0..3)
+        .map(|i| {
+            m.materials
+                .iter()
+                .map(|mat| &mat.maps[i])
+                .collect::<std::collections::HashSet<_>>()
+                .iter()
+                .map(|key| {
+                    m.blocks.get(*key).map_or_else(
+                        || m.textures.get(*key).map_or(4, |t| t.width * t.height * 4),
+                        |b| b.data.len(),
+                    )
+                })
+                .sum::<usize>()
+        })
+        .sum::<usize>()
+}
 pub(super) struct Scene {
+    lod: usize,
+    texture_bytes: usize,
     vertices: w::Buffer,
     indices: w::Buffer,
     edges: Option<w::Buffer>,
@@ -15,6 +35,8 @@ pub(super) struct Scene {
     centers: Vec<Vec3>,
     center: Vec3,
     extent: f32,
+    inverse_bind: Vec<Mat4>,
+    joints: w::Buffer,
     posed: bool,
     shadow_key: Option<((usize, u8), Vec<usize>)>,
 }
@@ -131,6 +153,7 @@ impl Gpu {
         let adapter = request(w::Backends::PRIMARY)?;
         let name = adapter.get_info().name;
         let (device, queue) = pollster::block_on(adapter.request_device(&w::DeviceDescriptor {
+            required_features: adapter.features() & w::Features::TEXTURE_COMPRESSION_BC,
             memory_hints: w::MemoryHints::MemoryUsage,
             ..Default::default()
         }))?;
@@ -172,7 +195,7 @@ impl Gpu {
         let sun = layout(d, &[uniform]);
         let globals = buffer(
             d,
-            &[0f32; 84],
+            &vec![0f32; 88 + 1024 * 12],
             w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
         );
         let shadow = d
@@ -256,7 +279,7 @@ impl Gpu {
                         array_stride: 32,
                         step_mode: w::VertexStepMode::Vertex,
                         attributes: &w::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2],
-                    }],
+                    },w::VertexBufferLayout {array_stride:12,step_mode:w::VertexStepMode::Vertex,attributes:&w::vertex_attr_array![3=>Uint16x4,4=>Uint8x4]}],
                 },
                 fragment: Some(w::FragmentState {
                     module: shader,
@@ -295,6 +318,11 @@ impl Gpu {
             })
         })
     }
+    pub fn supports_bc(&self) -> bool {
+        self.device
+            .features()
+            .contains(w::Features::TEXTURE_COMPRESSION_BC)
+    }
     fn upload(&self, m: &Mesh) -> Result<Scene> {
         let d = &self.device;
         let mut lo = Vec3::splat(f32::INFINITY);
@@ -322,95 +350,130 @@ impl Gpu {
                 let tris = &m.triangles[part.first..part.first + part.count];
                 tris.iter()
                     .flatten()
-                    .map(|&i| Vec3::from_slice(&vertices[i]))
+                    .map(|&i| Vec3::from_slice(&vertices[i as usize]))
                     .sum::<Vec3>()
                     / (3 * part.count) as f32
             })
             .collect();
-        let indices = m
-            .triangles
-            .iter()
-            .flatten()
-            .map(|&i| i as u32)
-            .collect::<Vec<_>>();
-        let sampler = d.create_sampler(&w::SamplerDescriptor {
-            address_mode_u: w::AddressMode::Repeat,
-            address_mode_v: w::AddressMode::Repeat,
-            mag_filter: w::FilterMode::Linear,
-            min_filter: w::FilterMode::Linear,
-            ..Default::default()
-        });
-        let mut views = std::collections::HashMap::new();
-        let mut groups = vec![];
-        for mat in &m.materials {
-            let mut missing = false;
-            let maps: [_; 3] = std::array::from_fn(|i| {
-                let key = &mat.maps[i];
-                let img = m.textures.get(key);
-                missing |= !key.is_empty() && img.is_none();
-                views
-                    .entry((i, key))
-                    .or_insert_with(|| {
-                        let fallback =
-                            [[205, 209, 218, 255], [128, 128, 255, 255], [12, 75, 0, 255]];
-                        let (width, height, bytes) = img.map_or((1, 1, &fallback[i][..]), |p| {
-                            (p.width as u32, p.height as u32, p.pixels.as_slice())
-                        });
-                        let descriptor = desc(
-                            width,
-                            height,
-                            1,
-                            if i == 0 {
-                                COLOR
-                            } else {
-                                w::TextureFormat::Rgba8Unorm
-                            },
-                            w::TextureUsages::TEXTURE_BINDING,
-                        );
-                        d.create_texture_with_data(
-                            &self.queue,
-                            &descriptor,
-                            w::util::TextureDataOrder::LayerMajor,
-                            bytes,
-                        )
-                        .create_view(&Default::default())
-                    })
-                    .clone()
+        let groups = if let Some(scene) = &self.scene {
+            scene.groups.clone()
+        } else {
+            let sampler = d.create_sampler(&w::SamplerDescriptor {
+                address_mode_u: w::AddressMode::Repeat,
+                address_mode_v: w::AddressMode::Repeat,
+                mag_filter: w::FilterMode::Linear,
+                min_filter: w::FilterMode::Linear,
+                mipmap_filter: w::FilterMode::Linear,
+                ..Default::default()
             });
-            let flags = buffer(
-                d,
-                &[
-                    mat.bucket as f32,
-                    missing as u8 as f32,
-                    mat.bump,
-                    mat.specular,
-                    mat.falloff,
-                    mat.fresnel,
-                    mat.emissive,
-                    0.,
-                ],
-                w::BufferUsages::UNIFORM,
-            );
-            use w::BindingResource::*;
-            groups.push(bind(
-                d,
-                &self.material,
-                &[
-                    Sampler(&sampler),
-                    TextureView(&maps[0]),
-                    TextureView(&maps[1]),
-                    TextureView(&maps[2]),
-                    flags.as_entire_binding(),
-                ],
-            ));
-        }
+            let mut views = std::collections::HashMap::new();
+            let mut groups = vec![];
+            for mat in &m.materials {
+                let mut missing = false;
+                let maps: [_; 3] = std::array::from_fn(|i| {
+                    let key = &mat.maps[i];
+                    let img = m.textures.get(key);
+                    missing |= !key.is_empty() && img.is_none();
+                    views
+                        .entry((i, key))
+                        .or_insert_with(|| {
+                            let fallback =
+                                [[205, 209, 218, 255], [128, 128, 255, 255], [12, 75, 0, 255]];
+                            let (width, height, bytes) = img
+                                .map_or((1, 1, &fallback[i][..]), |p| {
+                                    (p.width as u32, p.height as u32, p.pixels.as_slice())
+                                });
+                            let mut descriptor = desc(
+                                width,
+                                height,
+                                1,
+                                if i == 0 {
+                                    COLOR
+                                } else {
+                                    w::TextureFormat::Rgba8Unorm
+                                },
+                                w::TextureUsages::TEXTURE_BINDING,
+                            );
+                            let bytes = if let Some(blocks) = m.blocks.get(key) {
+                                use w::TextureFormat::*;
+                                descriptor.format = match (blocks.bc1, i == 0) {
+                                    (true, true) => Bc1RgbaUnormSrgb,
+                                    (true, false) => Bc1RgbaUnorm,
+                                    (false, true) => Bc3RgbaUnormSrgb,
+                                    (false, false) => Bc3RgbaUnorm,
+                                };
+                                descriptor.mip_level_count = blocks.levels;
+                                blocks.data.as_slice()
+                            } else {
+                                bytes
+                            };
+                            d.create_texture_with_data(
+                                &self.queue,
+                                &descriptor,
+                                w::util::TextureDataOrder::LayerMajor,
+                                bytes,
+                            )
+                            .create_view(&Default::default())
+                        })
+                        .clone()
+                });
+                let flags = buffer(
+                    d,
+                    &[
+                        mat.bucket as f32,
+                        missing as u8 as f32,
+                        mat.bump,
+                        mat.specular,
+                        mat.falloff,
+                        mat.fresnel,
+                        mat.emissive,
+                        0.,
+                    ],
+                    w::BufferUsages::UNIFORM,
+                );
+                use w::BindingResource::*;
+                groups.push(bind(
+                    d,
+                    &self.material,
+                    &[
+                        Sampler(&sampler),
+                        TextureView(&maps[0]),
+                        TextureView(&maps[1]),
+                        TextureView(&maps[2]),
+                        flags.as_entire_binding(),
+                    ],
+                ));
+            }
+            groups
+        };
+        let joints = m
+            .influences
+            .iter()
+            .map(|influences| {
+                let mut packed = [0u8; 12];
+                for (i, &(id, weight)) in influences.iter().enumerate() {
+                    if (id as usize) < m.bones.len() {
+                        packed[2 * i..2 * i + 2].copy_from_slice(&id.to_le_bytes());
+                        packed[8 + i] = weight;
+                    }
+                }
+                packed
+            })
+            .collect::<Vec<_>>();
         Ok(Scene {
+            lod: m.lod,
+            inverse_bind: Vec::new(),
+            joints: buffer(d, &joints, w::BufferUsages::VERTEX),
+            texture_bytes: self
+                .scene
+                .as_ref()
+                .map_or_else(|| texture_bytes(m), |s| s.texture_bytes),
             vertices: buffer(
                 d,
                 &vertices,
                 w::BufferUsages::VERTEX | w::BufferUsages::COPY_DST,
             ),
-            indices: buffer(d, &indices, w::BufferUsages::INDEX),
+            indices: buffer(d, &m.triangles, w::BufferUsages::INDEX),
             edges: None,
             groups,
             centers,
@@ -425,20 +488,13 @@ impl Gpu {
         let [w, h] = o.size;
         let row = (w * 4).next_multiple_of(256);
         let base = 4 * 1024 * 1024
-            + m.vertices.len() * 32
+            + m.vertices.len() * 44
             + m.triangles.len() * if o.wire { 36 } else { 12 }
             + row as usize * h as usize * 2
-            + (0..3)
-                .map(|i| {
-                    m.materials
-                        .iter()
-                        .map(|mat| &mat.maps[i])
-                        .collect::<std::collections::HashSet<_>>()
-                        .iter()
-                        .map(|key| m.textures.get(*key).map_or(4, |t| t.width * t.height * 4))
-                        .sum::<usize>()
-                })
-                .sum::<usize>();
+            + self
+                .scene
+                .as_ref()
+                .map_or_else(|| texture_bytes(m), |scene| scene.texture_bytes);
         let budget = o.mb * 1024 * 1024;
         let pixels = (w * h) as usize;
         let aa = o.aa && base + 32 * pixels <= budget;
@@ -460,23 +516,34 @@ impl Gpu {
         {
             self.targets = None;
         }
-        if self.scene.is_none() {
+        if self.scene.as_ref().is_none_or(|s| s.lod != m.lod) {
             self.scene = Some(self.upload(m)?);
         }
         let scene = self.scene.as_mut().unwrap();
         if !o.wire {
             scene.edges = None;
         }
-        let mut skinned = None;
-        if !o.pose.is_empty() || scene.posed {
-            scene.shadow_key = None;
-            let vertices = skin(m, o, scene.center, scene.extent)?;
-            self.queue
-                .write_buffer(&scene.vertices, 0, bytemuck::cast_slice(&vertices));
-            scene.posed = !o.pose.is_empty();
-            if o.pick.is_some() {
-                skinned = Some(vertices);
+        let palette = if o.pose.is_empty() {
+            Vec::new()
+        } else {
+            if scene.inverse_bind.is_empty() {
+                scene.inverse_bind = inverse_bind(m)?;
             }
+            palette(m, o, &scene.inverse_bind)?
+        };
+        if !palette.is_empty() || scene.posed {
+            scene.shadow_key = None;
+        }
+        scene.posed = !palette.is_empty();
+        if scene.posed {
+            let mut rows = Vec::with_capacity(palette.len() * 3);
+            for matrix in &palette {
+                for i in 0..3 {
+                    rows.push(matrix.row(i).to_array());
+                }
+            }
+            self.queue
+                .write_buffer(&self.globals, 88 * 4, bytemuck::cast_slice(&rows));
         }
         let d = &self.device;
         let (s, c) = o.yaw.sin_cos();
@@ -494,11 +561,14 @@ impl Gpu {
             * Mat4::from_scale(Vec3::new(1., count as f32, 1.))
             * view;
         if let Some(point) = o.pick {
-            let vertices = match skinned {
-                Some(v) => v,
-                None => skin(m, o, scene.center, scene.extent)?,
+            info.picked = if palette.is_empty() {
+                let normalize = Mat4::from_scale(Vec3::splat(scene.extent.recip()))
+                    * Mat4::from_translation(-scene.center);
+                pick_part(m, &m.vertices, view * normalize, point, &o.hidden)
+            } else {
+                let vertices = skin(m, &palette, scene.center, scene.extent);
+                pick_part(m, &vertices, view, point, &o.hidden)
             };
-            info.picked = pick_part(m, &vertices, view, point, &o.hidden);
         }
         let (sun, tint, strength) = match o.preset {
             1 => (Vec3::new(0.6, -0.25, 1.), [1., 0.94, 0.78, 0.55], 1.55),
@@ -511,7 +581,10 @@ impl Gpu {
         let strength = strength * f32::from(o.intensity.min(200)) / 100.;
         let light = Mat4::orthographic_rh(-0.95, 0.95, -0.95, 0.95, 0.1, 4.)
             * Mat4::look_at_rh(sun * 2., Vec3::ZERO, Vec3::Z);
-        let mut data = [0.0f32; 84];
+        let mut data = [0.0f32; 88];
+        if scene.posed {
+            data[84..88].copy_from_slice(&scene.center.extend(scene.extent).to_array());
+        }
         data[0..16].copy_from_slice(&view.to_cols_array());
         data[16..32].copy_from_slice(&light.to_cols_array());
         data[32..36].copy_from_slice(&eye.extend(1.).to_array());
@@ -531,8 +604,14 @@ impl Gpu {
         );
         self.queue
             .write_buffer(&self.globals, 0, bytemuck::cast_slice(&data));
+        let mut hidden = vec![false; m.parts.len()];
+        for &id in &o.hidden {
+            if let Some(flag) = hidden.get_mut(id) {
+                *flag = true;
+            }
+        }
         let mut order = (0..m.parts.len())
-            .filter(|id| !o.hidden.contains(id))
+            .filter(|&id| !hidden[id])
             .collect::<Vec<_>>();
         let blend = |id: usize| matches!(m.materials[m.parts[id].material].bucket, 1 | 2);
         order.sort_by(|&a, &b| {
@@ -642,6 +721,7 @@ impl Gpu {
             });
             let wire = o.wire && !shadow;
             pass.set_vertex_buffer(0, scene.vertices.slice(..));
+            pass.set_vertex_buffer(1, scene.joints.slice(..));
             pass.set_index_buffer(
                 if wire {
                     scene
@@ -650,7 +730,7 @@ impl Gpu {
                             let edges = m
                                 .triangles
                                 .iter()
-                                .flat_map(|&[a, b, c]| [a, b, b, c, c, a].map(|i| i as u32))
+                                .flat_map(|&[a, b, c]| [a, b, b, c, c, a])
                                 .collect::<Vec<_>>();
                             buffer(d, &edges, w::BufferUsages::INDEX)
                         })
@@ -723,9 +803,26 @@ impl Gpu {
 
 // YCD local tracks replace the corresponding bind components. Weighted vertices
 // start in model space, so the palette must include the inverse bind transform.
-fn skin(m: &Mesh, o: &Options, center: Vec3, extent: f32) -> Result<Vec<[f32; 8]>> {
-    use glam::Quat;
+fn inverse_bind(m: &Mesh) -> Result<Vec<Mat4>> {
     let mut rest: Vec<Mat4> = Vec::with_capacity(m.bones.len());
+    for bone in &m.bones {
+        let q = glam::Quat::from_array(bone.rotation);
+        ensure!(q.length_squared() > 0.00001, "Invalid bind rotation");
+        let local = Mat4::from_scale_rotation_translation(
+            bone.scale.into(),
+            q.normalize(),
+            bone.translation.into(),
+        );
+        rest.push(if bone.parent < 0 {
+            local
+        } else {
+            rest[bone.parent as usize] * local
+        });
+    }
+    Ok(rest.into_iter().map(|m| m.inverse()).collect())
+}
+fn palette(m: &Mesh, o: &Options, inverse: &[Mat4]) -> Result<Vec<Mat4>> {
+    use glam::Quat;
     let mut current: Vec<Mat4> = Vec::with_capacity(m.bones.len());
     let mut palette = Vec::with_capacity(m.bones.len());
     let mut pose_map = std::collections::HashMap::<
@@ -741,7 +838,7 @@ fn skin(m: &Mesh, o: &Options, center: Vec3, extent: f32) -> Result<Vec<[f32; 8]
             _ => {}
         }
     }
-    for bone in &m.bones {
+    for (bone, bind) in m.bones.iter().zip(inverse) {
         let mut t = Vec3::from_array(bone.translation);
         let mut q = Quat::from_array(bone.rotation);
         let mut s = Vec3::from_array(bone.scale);
@@ -753,11 +850,6 @@ fn skin(m: &Mesh, o: &Options, center: Vec3, extent: f32) -> Result<Vec<[f32; 8]
                 list[bone.parent as usize] * mat
             }
         };
-        let bind = world(
-            &rest,
-            Mat4::from_scale_rotation_translation(s, q.normalize(), t),
-        );
-        rest.push(bind);
         if let Some(&(pt, pq, ps)) = pose_map.get(&bone.tag) {
             if let Some(v) = pt {
                 t = Vec3::from_slice(&v);
@@ -774,11 +866,14 @@ fn skin(m: &Mesh, o: &Options, center: Vec3, extent: f32) -> Result<Vec<[f32; 8]
             Mat4::from_scale_rotation_translation(s, q.normalize(), t),
         );
         current.push(pose);
-        let delta = pose * bind.inverse();
+        let delta = pose * *bind;
         ensure!(delta.is_finite(), "Invalid animation transform");
         palette.push(delta);
     }
-    Ok(m.vertices
+    Ok(palette)
+}
+fn skin(m: &Mesh, palette: &[Mat4], center: Vec3, extent: f32) -> Vec<[f32; 8]> {
+    m.vertices
         .iter()
         .zip(&m.normals)
         .zip(&m.influences)
@@ -806,7 +901,7 @@ fn skin(m: &Mesh, o: &Options, center: Vec3, extent: f32) -> Result<Vec<[f32; 8]
             p = (p - center) / extent;
             [p.x, p.y, p.z, normal.x, normal.y, normal.z, v[3], v[4]]
         })
-        .collect())
+        .collect()
 }
 
 #[cfg(test)]
@@ -832,18 +927,24 @@ fn weighted_pose_respects_bind_and_parent() -> Result<()> {
         rotation: [0., 0., 0., 1.],
     });
     let mut o = Options::default();
-    assert_eq!(skin(&m, &o, Vec3::ZERO, 1.)?[0][0], 1.);
+    assert_eq!(
+        skin(&m, &palette(&m, &o, &inverse_bind(&m)?)?, Vec3::ZERO, 1.)[0][0],
+        1.
+    );
     o.pose = vec![(0, 0, [2., 0., 0., 0.]), (42, 0, [3., 0., 0., 0.])];
-    assert_eq!(skin(&m, &o, Vec3::ZERO, 1.)?[0][0], 4.);
+    assert_eq!(
+        skin(&m, &palette(&m, &o, &inverse_bind(&m)?)?, Vec3::ZERO, 1.)[0][0],
+        4.
+    );
     o.pose = vec![(42, 1, [0.; 4])];
-    assert!(skin(&m, &o, Vec3::ZERO, 1.).is_err());
+    assert!(palette(&m, &o, &inverse_bind(&m)?).is_err());
     Ok(())
 }
 
 // Orthographic projection keeps depth linear across each projected triangle.
-fn pick_part(
+fn pick_part<const N: usize>(
     mesh: &Mesh,
-    vertices: &[[f32; 8]],
+    vertices: &[[f32; N]],
     view: Mat4,
     point: [f32; 2],
     hidden: &[usize],
@@ -859,7 +960,7 @@ fn pick_part(
             continue;
         }
         for triangle in &mesh.triangles[part.first..part.first + part.count] {
-            let [a, b, c] = triangle.map(|i| projected[i]);
+            let [a, b, c] = triangle.map(|i| projected[i as usize]);
             let ab = (b - a).truncate();
             let ac = (c - a).truncate();
             let d = glam::Vec2::from_array(point) - a.truncate();
@@ -904,4 +1005,51 @@ fn pick_frontmost_visible_part() {
     assert_eq!(pick([0.2, 0.2], &[]), Some(1));
     assert_eq!(pick([0.2, 0.2], &[1]), Some(0));
     assert_eq!(pick([-0.1, 0.1], &[]), None);
+}
+
+#[test]
+#[ignore = "requires a graphics adapter"]
+fn gpu_pose_moves_and_restores_geometry() -> Result<()> {
+    use vweapons_core::Bone;
+    let mesh = Mesh {
+        bones: vec![Bone {
+            tag: 42,
+            parent: -1,
+            translation: [0.; 3],
+            rotation: [0., 0., 0., 1.],
+            scale: [1.; 3],
+        }],
+        vertices: vec![
+            [-0.5, 0., -0.5, 0., 0.],
+            [0.5, 0., -0.5, 0., 0.],
+            [0., 0., 0.5, 0., 0.],
+        ],
+        normals: vec![[0., 1., 0.]; 3],
+        influences: vec![[(0, 255), (0, 0), (0, 0), (0, 0)]; 3],
+        triangles: vec![[0, 1, 2]],
+        materials: vec![Material::default()],
+        parts: vec![Part {
+            first: 0,
+            count: 1,
+            material: 0,
+        }],
+        ..Default::default()
+    };
+    let mut gpu = Gpu::new(false)?;
+    let mut draw = |pose| -> Result<Vec<u8>> {
+        let opts = Options {
+            size: [96, 96],
+            pose,
+            ..Default::default()
+        };
+        let mut pixels = Vec::new();
+        gpu.draw(&mesh, &opts, &mut Report::default())?
+            .write(96, &mut pixels)?;
+        Ok(pixels)
+    };
+    let original = draw(vec![])?;
+    let shifted = draw(vec![(42, 0, [0.25, 0., 0., 0.])])?;
+    assert_ne!(original, shifted);
+    assert_eq!(original, draw(vec![])?);
+    Ok(())
 }

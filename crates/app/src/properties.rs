@@ -3,6 +3,7 @@ pub(super) struct Preset {
     class: Archetype,
     base: Option<BaseWeapon>,
     info: Node,
+    fields: std::collections::HashMap<String, usize>,
 }
 
 impl Preset {
@@ -11,10 +12,16 @@ impl Preset {
         project
             .add_base_weapon("WEAPON_PRESET", class, base, "preset", vec![])
             .ok()?;
+        let info = project.weapons.pop()?.info;
+        let mut fields = std::collections::HashMap::new();
+        for (i, node) in info.children.iter().enumerate() {
+            fields.entry(node.tag.clone()).or_insert(i);
+        }
         Some(Self {
             class,
             base,
-            info: project.weapons.pop()?.info,
+            info,
+            fields,
         })
     }
     fn changed_number(&self, child: &Node, attr: usize) -> Option<String> {
@@ -22,7 +29,7 @@ impl Preset {
         if !matches!(key.as_str(), "value" | "x" | "y" | "z") {
             return None;
         }
-        let raw = self.info.child(&child.tag)?.attr(key)?;
+        let raw = self.info.children[*self.fields.get(&child.tag)?].attr(key)?;
         let value = raw.parse::<f64>().ok()?;
         (value.is_finite() && value != current.parse::<f64>().ok()?).then(|| raw.to_owned())
     }

@@ -25,30 +25,44 @@ fn decode(path: &Path) -> Result<Probe> {
     let columns = (0..w)
         .map(|x| ((f64::from(x) + 0.5) * std::f64::consts::TAU / f64::from(w)).sin_cos())
         .collect::<Vec<_>>();
-    for (row, scanline) in pixels.chunks_exact(w as usize * 12).enumerate() {
-        let (s, z) = ((row as f64 + 0.5) * std::f64::consts::PI / f64::from(h)).sin_cos();
-        for (&(sin, cos), rgb) in columns.iter().zip(scanline.as_chunks::<12>().0) {
-            let (x, y) = (cos * s, sin * s);
-            let color = std::array::from_fn::<_, 3, _>(|i| {
-                f64::from(f32::from_ne_bytes(rgb.as_chunks::<4>().0[i])).clamp(0., 65504.)
-            });
-            total += s;
-            let basis = [
-                1.,
-                3. * y,
-                3. * z,
-                3. * x,
-                15. * x * y,
-                15. * y * z,
-                1.25 * (3. * z * z - 1.),
-                15. * x * z,
-                3.75 * (x * x - y * y),
-            ];
-            for (sum, weight) in sums.iter_mut().zip(basis) {
-                for (channel, value) in sum.iter_mut().zip(color) {
-                    *channel += value * weight * s;
+    use rayon::prelude::*;
+    let rows = pixels
+        .par_chunks_exact(w as usize * 12)
+        .enumerate()
+        .map(|(row, scanline)| {
+            let mut sums = [[0f64; 3]; 9];
+            let mut total = 0.;
+            let (s, z) = ((row as f64 + 0.5) * std::f64::consts::PI / f64::from(h)).sin_cos();
+            for (&(sin, cos), rgb) in columns.iter().zip(scanline.as_chunks::<12>().0) {
+                let (x, y) = (cos * s, sin * s);
+                let color = std::array::from_fn::<_, 3, _>(|i| {
+                    f64::from(f32::from_ne_bytes(rgb.as_chunks::<4>().0[i])).clamp(0., 65504.)
+                });
+                total += s;
+                let basis = [
+                    1.,
+                    3. * y,
+                    3. * z,
+                    3. * x,
+                    15. * x * y,
+                    15. * y * z,
+                    1.25 * (3. * z * z - 1.),
+                    15. * x * z,
+                    3.75 * (x * x - y * y),
+                ];
+                for (sum, weight) in sums.iter_mut().zip(basis) {
+                    for (channel, value) in sum.iter_mut().zip(color) {
+                        *channel += value * weight * s;
+                    }
                 }
             }
+            (sums, total)
+        })
+        .collect::<Vec<_>>();
+    for (row, weight) in rows {
+        total += weight;
+        for (sum, value) in sums.as_flattened_mut().iter_mut().zip(row.as_flattened()) {
+            *sum += value;
         }
     }
     let mut probe = sums.map(|rgb| {

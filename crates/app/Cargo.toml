@@ -13,6 +13,8 @@ gpui = { workspace = true, optional = true }
 
 image = { version = "0.25", default-features = false, features = ["png","hdr"] }
 png = "0.18"
+rayon = "1"
+regex = "1"
 rfd = "0.17"
 anyhow = "1"
 serde_json = "1"
@@ -31,7 +33,7 @@ required-features = ["gpui"]
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
-windows = { version = "0.61", features = ["Win32_Graphics_DirectWrite", "Win32_System_Console", "Win32_System_Com", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
+windows = { version = "0.61", features = ["Win32_Graphics_DirectWrite", "Win32_System_Console", "Win32_System_Com", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
 
 [build-dependencies]
 embed-resource = "3"

@@ -466,7 +466,8 @@ pub(super) fn drive(handle: gpui::AnyWindowHandle, cx: &mut Context<Editor>) {
                 continue;
             }
             this.update(cx, |e, cx| {
-                if e.busy || e.viewer().is_some_and(|v| v.pending) {
+                if e.busy || (stage == 0 && e.save_pending) || e.viewer().is_some_and(|v| v.pending)
+                {
                     return;
                 }
                 fs::write(root.join("stage"), stage.to_string()).unwrap();

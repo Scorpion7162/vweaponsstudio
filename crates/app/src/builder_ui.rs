@@ -139,7 +139,6 @@ impl Editor {
             let next = drag.stat.at(x, drag.bounds);
             if session.text() != next {
                 session.set_value(next);
-                self.preview = None;
                 cx.notify();
             }
         }
@@ -816,6 +815,7 @@ impl Editor {
                 let Some((button, last)) = v.drag else { return };
                 if event.pressed_button != Some(button) {
                     v.drag = None;
+                    cx.notify();
                     return;
                 }
                 let dx = f32::from(event.position.x - last.x);
@@ -854,15 +854,27 @@ impl Editor {
             }),
         );
         for button in [MouseButton::Left, MouseButton::Right] {
-            canvas = canvas.on_mouse_down(
-                button,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    if let Some(v) = this.viewer() {
-                        v.drag = Some((button, event.position));
+            let release =
+                move |this: &mut Self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>| {
+                    if let Some(v) = this.viewer()
+                        && v.drag.is_some_and(|(b, _)| b == button)
+                    {
+                        v.drag = None;
+                        cx.notify();
                     }
-                }),
-            );
+                };
+            canvas = canvas
+                .on_mouse_up(button, cx.listener(release))
+                .on_mouse_up_out(button, cx.listener(release))
+                .on_mouse_down(
+                    button,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(v) = this.viewer() {
+                            v.drag = Some((button, event.position));
+                        }
+                    }),
+                );
         }
         let mut canvas = Some(canvas);
         use crate::visual::Panel::*;

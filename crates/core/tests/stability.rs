@@ -287,8 +287,15 @@ fn archived_resource_roundtrip() -> Result<()> {
     fs::write(&asset, "before")?;
     let progress = Default::default();
     p.folder_progress(root, &dest, Default::default(), &progress, false)?;
-    fs::write(&asset, "after")?;
+    // Equal length and restored timestamps must not conceal changed bytes.
+    let modified = fs::metadata(&asset)?.modified()?;
+    fs::write(&asset, "after!")?;
+    fs::File::options()
+        .write(true)
+        .open(&asset)?
+        .set_modified(modified)?;
     p.folder_progress(root, &dest, Default::default(), &progress, true)?;
+    assert_eq!(fs::read(dest.join("stream/extra.ytd"))?, b"after!");
     vweapons_core::rollback_export(root, &dest, &progress)?;
     assert_eq!(fs::read(dest.join("stream/extra.ytd"))?, b"before");
     fs::write(dest.join("stream/extra.ytd"), "manual")?;
@@ -356,5 +363,66 @@ fn failed_and_unchanged_updates_preserve_last_revision() -> Result<()> {
     fs::remove_dir(dest.join("custom"))?;
     vweapons_core::rollback_export(dir, &dest, &progress)?;
     assert_eq!(fs::read(dest.join("stream/item.ydr"))?, b"one");
+    Ok(())
+}
+
+#[test]
+fn managed_history_is_bounded_and_isolated_from_live_writes() -> Result<()> {
+    let temp = tempdir()?;
+    let root = temp.path();
+    let dest = root.join("pack");
+    let mut p = project()?;
+    p.assets.extend(["constant.ytd".into(), "edit.ydr".into()]);
+    p.save(root)?;
+    fs::write(root.join("assets/constant.ytd"), "unchanged")?;
+    for i in 0..8 {
+        fs::write(root.join("assets/edit.ydr"), [i])?;
+        p.folder_progress(root, &dest, Default::default(), &Default::default(), i > 0)?;
+    }
+    fs::write(dest.join("stream/constant.ytd"), "modified")?;
+    let history = fs::read_dir(root.join(".export-history"))?
+        .next()
+        .unwrap()?
+        .path();
+    assert_eq!(fs::read_dir(&history)?.count(), 5);
+    for revision in fs::read_dir(history)? {
+        assert_eq!(
+            fs::read(revision?.path().join("resource/stream/constant.ytd"))?,
+            b"unchanged"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn zip_keeps_asset_boundaries_and_aborts_on_missing_input() -> Result<()> {
+    use std::io::Read;
+    let tmp = tempdir()?;
+    let root = tmp.path();
+    let mut p = project()?;
+    p.save(root)?;
+    let files = [
+        ("a.ytd", vec![]),
+        ("b.ydr", vec![17; 512 * 1024]),
+        ("c.ytd", vec![42; 2 * 1024 * 1024 + 13]),
+        ("d.ytd", vec![7]),
+    ];
+    for (name, bytes) in &files {
+        p.assets.insert((*name).into());
+        fs::write(root.join("assets").join(name), bytes)?;
+    }
+    let path = root.join("pack.zip");
+    p.assets.insert("missing.ytd".into());
+    assert!(p.build_zip(root, &path, Default::default()).is_err());
+    assert!(!path.exists());
+    p.assets.remove("missing.ytd");
+    p.build_zip(root, &path, Default::default())?;
+    let mut zip = zip::ZipArchive::new(fs::File::open(path)?)?;
+    for (name, expected) in files {
+        let mut bytes = Vec::new();
+        zip.by_name(&format!("stream/{name}"))?
+            .read_to_end(&mut bytes)?;
+        assert_eq!(bytes, expected);
+    }
     Ok(())
 }

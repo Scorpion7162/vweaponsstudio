@@ -5893,6 +5893,8 @@ dependencies = [
  "image",
  "png 0.18.1",
  "raw-window-handle",
+ "rayon",
+ "regex",
  "rfd",
  "semver",
  "serde",
@@ -5924,6 +5926,7 @@ dependencies = [
  "tempfile",
  "texpresso",
  "walkdir",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

@@ -102,6 +102,38 @@ fn block_format(format: &str) -> Option<texpresso::Format> {
     }
 }
 
+pub struct ResizeSession {
+    asset: String,
+    resource: Resource,
+    signature: u64,
+}
+impl ResizeSession {
+    pub fn before(&self, index: usize) -> Result<crate::PixelsPreview> {
+        self.resource.thumbnail(index)
+    }
+    pub fn preview(
+        &self,
+        index: usize,
+        halves: u8,
+        compression: TextureCompression,
+    ) -> Result<(TextureResize, crate::PixelsPreview)> {
+        let plan = self.resource.prepare_resize(
+            &self.asset,
+            index,
+            halves,
+            compression,
+            self.signature,
+        )?;
+        let mut info = plan.info.clone();
+        info.width = u16::from_le_bytes(read(&plan.metadata, 0)?);
+        info.height = u16::from_le_bytes(read(&plan.metadata, 2)?);
+        info.format = String::from_utf8_lossy(&plan.metadata[8..12]).into_owned();
+        let stride = u16::from_le_bytes(read(&plan.metadata, 6)?) as usize;
+        let after = decode_surface(&info, stride, &plan.pixels, 512)?;
+        Ok((plan, after))
+    }
+}
+
 pub struct TextureResize {
     asset: String,
     signature: u64,
@@ -123,6 +155,103 @@ impl TextureResize {
 }
 
 impl Resource {
+    // Only relocate known, disjoint BC surfaces. Preserve unfamiliar layouts byte for byte.
+    fn compact_dictionary(&mut self) -> Result<()> {
+        if u32::from_le_bytes(read(&self.header, 4)?) != 13 || self.textures.is_empty() {
+            return Ok(());
+        }
+        let mut ranges = Vec::new();
+        for t in &self.textures {
+            let meta = &self.data[..self.system];
+            let offset = t.offset;
+            let w = u16::from_le_bytes(read(meta, offset + 0x50)?) as usize;
+            let h = u16::from_le_bytes(read(meta, offset + 0x52)?) as usize;
+            let levels = meta[offset + 0x5d];
+            let Some(codec) = block_format(&String::from_utf8_lossy(
+                &meta[offset + 0x58..offset + 0x5c],
+            )) else {
+                return Ok(());
+            };
+            if !w.is_power_of_two()
+                || !h.is_power_of_two()
+                || !(1..=16).contains(&levels)
+                || w.min(h) >> (levels - 1) < 4
+                || read::<2>(meta, offset + 0x54)? != [1, 0]
+                || u16::from_le_bytes(read(meta, offset + 0x56)?) as usize
+                    != w * codec.block_size() / 16
+            {
+                return Ok(());
+            }
+            let length: usize = (0..levels)
+                .map(|l| codec.compressed_size(w >> l, h >> l))
+                .sum();
+            ranges.push((t.graphics, length, offset));
+        }
+        ranges.sort_unstable();
+        let gfx = &self.data[self.system..];
+        let mut end = 0;
+        let mut used = 0usize;
+        for &(start, len, _) in &ranges {
+            if start < used.next_multiple_of(128)
+                || start < end
+                || start + len > gfx.len()
+                || gfx[end..start].iter().any(|&b| b != 0)
+            {
+                return Ok(());
+            }
+            end = start + len;
+            used = used.next_multiple_of(128) + len;
+        }
+        // One contiguous physical page keeps every surface within a page boundary.
+        let size = used.max(8192).next_power_of_two();
+        if size >= gfx.len() || gfx[end..].iter().any(|&b| b != 0) {
+            return Ok(());
+        }
+        let flags = (u32::from_le_bytes(read(&self.header, 12)?) & 0xf0000000)
+            | (1 << 17)
+            | (size.ilog2() - 13);
+        ensure!(
+            ydr::page_size(flags) == size as u64,
+            "Invalid graphics page size"
+        );
+        let pages = u64::from_le_bytes(read(&self.data, 8)?);
+        if pages != 0 {
+            let Some(pos) = pages
+                .checked_sub(0x5000_0000)
+                .filter(|&p| p >= 64 && p + 16 <= self.system as u64)
+            else {
+                return Ok(());
+            };
+            let pos = pos as usize;
+            let count = usize::from(self.data[pos + 8]) + usize::from(self.data[pos + 9]);
+            if pos + 16 + 8 * count > self.system
+                || self.data[pos + 9] == 0
+                || ranges
+                    .iter()
+                    .any(|&(_, _, offset)| (offset..offset + 0x90).contains(&(pos + 9)))
+            {
+                return Ok(());
+            }
+            self.data[pos + 9] = 1;
+        }
+        let mut cursor = 0usize;
+        for (start, len, offset) in ranges {
+            let dst = cursor.next_multiple_of(128);
+            debug_assert!(dst <= start);
+            self.data.copy_within(
+                self.system + start..self.system + start + len,
+                self.system + dst,
+            );
+            self.data[self.system + cursor..self.system + dst].fill(0);
+            self.data[offset + 0x70..offset + 0x78]
+                .copy_from_slice(&(0x6000_0000u64 + dst as u64).to_le_bytes());
+            cursor = dst + len;
+        }
+        self.data.truncate(self.system + size);
+        self.data[self.system + cursor..].fill(0);
+        self.header[12..16].copy_from_slice(&flags.to_le_bytes());
+        Ok(())
+    }
     fn signature(&self) -> u64 {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut hash = DefaultHasher::new();
@@ -137,6 +266,7 @@ impl Resource {
         index: usize,
         halves: u8,
         compression: TextureCompression,
+        signature: u64,
     ) -> Result<TextureResize> {
         let t = self.textures.get(index).context("Missing texture")?;
         let info = &t.info;
@@ -241,7 +371,7 @@ impl Resource {
         metadata[13] = levels;
         Ok(TextureResize {
             asset: asset.into(),
-            signature: self.signature(),
+            signature,
             offset,
             start,
             capacity,
@@ -303,6 +433,13 @@ impl Resource {
     }
 
     pub(crate) fn load_metadata(path: &Path) -> Result<Vec<TextureInfo>> {
+        Ok(Self::read_maps(path, |_| false)?
+            .textures
+            .into_iter()
+            .map(|t| t.info)
+            .collect())
+    }
+    pub(crate) fn read_maps(path: &Path, mut wanted: impl FnMut(&str) -> bool) -> Result<Self> {
         let mut input = BufReader::new(fs::File::open(path)?);
         let mut header = [0; 16];
         input.read_exact(&mut header)?;
@@ -322,12 +459,31 @@ impl Resource {
             "Invalid or oversized texture resource"
         );
         let mut data = vec![0; system];
-        DeflateDecoder::new(input).read_exact(&mut data)?;
-        Ok(Self::from_data(header, data, system, graphics, drawable)?
-            .textures
-            .into_iter()
-            .map(|t| t.info)
-            .collect())
+        let mut decoder = DeflateDecoder::new(input);
+        decoder.read_exact(&mut data)?;
+        let mut resource = Self::from_data(header, data, system, graphics, drawable)?;
+        // Deflate is sequential. Stop after the last requested mip chain.
+        let mut end = 0;
+        for t in &resource.textures {
+            if !wanted(&t.info.name.to_ascii_lowercase()) {
+                continue;
+            }
+            let (mut w, mut h) = (usize::from(t.info.width), usize::from(t.info.height));
+            let mut bytes = 0;
+            if let Some(codec) = block_format(&t.info.format) {
+                for _ in 0..t.info.levels.max(1) {
+                    bytes += codec.compressed_size(w, h);
+                    w = (w / 2).max(1);
+                    h = (h / 2).max(1);
+                }
+            } else {
+                bytes = t.stride * h;
+            }
+            end = end.max((t.graphics + bytes).min(graphics));
+        }
+        resource.data.resize(system + end, 0);
+        decoder.read_exact(&mut resource.data[system..])?;
+        Ok(resource)
     }
 
     fn from_data(
@@ -535,6 +691,7 @@ impl Resource {
         index: usize,
         compression: TextureCompression,
         reduction: u8,
+        extend: bool,
     ) -> Result<bool> {
         let texture = self
             .textures
@@ -560,6 +717,93 @@ impl Resource {
         }
         let (width, height) = (info.width as usize, info.height as usize);
         let mut skip = 0;
+        if info.levels == 1
+            && info.can_generate_mips
+            && (reduction > 0 || (extend && convert))
+            && let Some(codec) = match compression {
+                TextureCompression::Keep => block_format(&info.format),
+                _ => target,
+            }
+        {
+            let desired = width.max(height) * (100 - reduction as usize) / 100;
+            while width.max(height) >> skip > desired && width.min(height) >> skip >= 16 {
+                skip += 1;
+            }
+            if skip > 0 || convert {
+                let start = self.system + texture.graphics;
+                let capacity = texture.stride * height;
+                ensure!(
+                    start + capacity <= self.data.len()
+                        && !self.textures.iter().any(|other| {
+                            other.info.index != index
+                                && other.graphics < texture.graphics + capacity
+                                && other.graphics
+                                    + (0..other.info.levels.max(1))
+                                        .map(|l| {
+                                            (other.stride * other.info.height as usize) >> (2 * l)
+                                        })
+                                        .sum::<usize>()
+                                    > texture.graphics
+                        }),
+                    "Incomplete or shared texture storage"
+                );
+                let mut rgba = self.decode(index, usize::MAX)?.pixels;
+                let (mut w, mut h) = (width, height);
+                for _ in 0..skip {
+                    rgba = halve_rgba(&rgba, w, h);
+                    w /= 2;
+                    h /= 2;
+                }
+                let offset = texture.offset;
+                let mut used = 0;
+                let mut levels = 0;
+                loop {
+                    let len = codec.compressed_size(w, h);
+                    if used + len > capacity {
+                        break;
+                    }
+                    if codec == Format::Bc1 && convert {
+                        for p in rgba.as_chunks_mut::<4>().0 {
+                            p[3] = 255;
+                        }
+                    }
+                    codec.compress(
+                        &rgba,
+                        w,
+                        h,
+                        texpresso::Params::default(),
+                        &mut self.data[start + used..start + used + len],
+                    );
+                    used += len;
+                    levels += 1;
+                    if !extend || w.min(h) < 8 {
+                        break;
+                    }
+                    rgba = halve_rgba(&rgba, w, h);
+                    w /= 2;
+                    h /= 2;
+                }
+                ensure!(levels > 0, "Choose a smaller size to fit this format");
+                self.data[start + used..start + capacity].fill(0);
+                self.data[offset + 0x50..offset + 0x52]
+                    .copy_from_slice(&(info.width >> skip).to_le_bytes());
+                self.data[offset + 0x52..offset + 0x54]
+                    .copy_from_slice(&(info.height >> skip).to_le_bytes());
+                let stride = ((width >> skip) * codec.block_size() / 16) as u16;
+                self.data[offset + 0x56..offset + 0x58].copy_from_slice(&stride.to_le_bytes());
+                if convert {
+                    self.data[offset + 0x58..offset + 0x5c].copy_from_slice(
+                        if codec == Format::Bc1 {
+                            b"DXT1"
+                        } else {
+                            b"DXT5"
+                        },
+                    );
+                }
+                self.data[offset + 0x5d] = levels;
+                return Ok(true);
+            }
+        }
         if reduction > 0 && info.can_reduce {
             let desired = width.max(height) * (100 - reduction as usize) / 100;
             while (width.max(height) >> skip) > desired
@@ -704,7 +948,7 @@ impl WeaponPackProject {
         for entry in index.map_or(0..resource.textures.len(), |index| {
             index..index.saturating_add(1)
         }) {
-            changed |= resource.optimise(entry, compression, reduction)?;
+            changed |= resource.optimise(entry, compression, reduction, false)?;
         }
         if !changed {
             return Ok(None);
@@ -734,7 +978,7 @@ impl WeaponPackProject {
         );
         let mut changed = false;
         for index in 0..resource.textures.len() {
-            changed |= resource.optimise(index, compression, reduction)?;
+            changed |= resource.optimise(index, compression, reduction, true)?;
         }
         if changed {
             let graphics = resource.data.len() - resource.system;
@@ -782,8 +1026,9 @@ impl WeaponPackProject {
     fn write_texture_asset(
         folder: &Path,
         asset: &str,
-        resource: Resource,
+        mut resource: Resource,
     ) -> Result<Vec<TextureInfo>> {
+        resource.compact_dictionary()?;
         let assets = folder.join("assets");
         let path = assets.join(asset);
         let suffix = if path
@@ -798,9 +1043,12 @@ impl WeaponPackProject {
             .suffix(suffix)
             .tempfile_in(&assets)?;
         staged.write_all(&resource.header)?;
-        let mut compressed = DeflateEncoder::new(staged.as_file_mut(), Compression::default());
+        let mut compressed = DeflateEncoder::new(
+            std::io::BufWriter::with_capacity(256 * 1024, staged.as_file_mut()),
+            Compression::default(),
+        );
         compressed.write_all(&resource.data)?;
-        compressed.finish()?;
+        compressed.finish()?.flush()?;
         staged.as_file().sync_all()?;
         drop(resource);
         let verified = Resource::load_metadata(staged.path())?;
@@ -809,7 +1057,7 @@ impl WeaponPackProject {
         let original = backup.join(asset);
         if !original.exists() {
             let mut copy = tempfile::NamedTempFile::new_in(&backup)?;
-            std::io::copy(&mut fs::File::open(&path)?, &mut copy)?;
+            std::io::copy(&mut fs::File::open(&path)?, copy.as_file_mut())?;
             copy.as_file().sync_all()?;
             copy.persist_noclobber(original)?;
         }
@@ -862,6 +1110,72 @@ impl Resource {
     }
     // Prefer an authored level when it is complete and belongs to this texture.
     // The editor thumbnail and resize tools must still sample the original surface.
+    pub(crate) fn compressed_map(
+        &self,
+        index: usize,
+        limit: usize,
+    ) -> Option<(crate::PixelsPreview, crate::BlockMap)> {
+        let t = self.textures.get(index)?;
+        let info = &t.info;
+        if !info.can_generate_mips || !matches!(info.format.as_str(), "DXT1" | "DXT5") {
+            return None;
+        }
+        let codec = block_format(&info.format)?;
+        let (mut w, mut h) = (info.width as usize, info.height as usize);
+        if w * h > 16_777_216 {
+            return None;
+        }
+        let mut start = self.system + t.graphics;
+        let end = self
+            .textures
+            .iter()
+            .filter(|other| other.graphics > t.graphics)
+            .map(|other| self.system + other.graphics)
+            .min()
+            .unwrap_or(self.data.len())
+            .min(self.data.len());
+        for level in 0..info.levels {
+            if w.min(h) < 4 {
+                break;
+            }
+            if w.max(h) <= limit {
+                let mut bytes = 0;
+                let mut levels = 0;
+                for shift in 0..info.levels - level {
+                    let (x, y) = (w >> shift, h >> shift);
+                    if x.min(y) < 4 {
+                        break;
+                    }
+                    let len = codec.compressed_size(x, y);
+                    if start + bytes + len > end {
+                        break;
+                    }
+                    bytes += len;
+                    levels += 1;
+                }
+                if levels == 0 {
+                    return None;
+                }
+                return Some((
+                    crate::PixelsPreview {
+                        width: w,
+                        height: h,
+                        pixels: Vec::new(),
+                        bytes,
+                    },
+                    crate::BlockMap {
+                        bc1: info.format == "DXT1",
+                        levels,
+                        data: self.data[start..start + bytes].to_vec(),
+                    },
+                ));
+            }
+            start += codec.compressed_size(w, h);
+            w /= 2;
+            h /= 2;
+        }
+        None
+    }
     pub(crate) fn decode_map(&self, index: usize, limit: usize) -> Result<crate::PixelsPreview> {
         let texture = self.textures.get(index).context("Missing texture")?;
         let info = &texture.info;
@@ -910,74 +1224,78 @@ impl Resource {
     }
     pub(crate) fn decode(&self, index: usize, limit: usize) -> Result<crate::PixelsPreview> {
         let texture = self.textures.get(index).context("Missing texture")?;
-        let info = &texture.info;
-        let (w, h) = (info.width as usize, info.height as usize);
-        ensure!(
-            w > 0 && h > 0 && w * h <= 16_777_216,
-            "Preview limited to 16 megapixels"
-        );
         let start = self.system + texture.graphics;
-        ensure!(limit > 0, "Invalid preview size");
-        let step = w.max(h).div_ceil(limit);
-        let width = w.div_ceil(step);
-        let height = h.div_ceil(step);
-        let mut pixels = vec![0; width * height * 4];
-        let bytes = if let Some(codec) = block_format(&info.format) {
-            let size = codec.compressed_size(w, h);
-            let data = self
-                .data
-                .get(start..start + size)
-                .context("Incomplete texture")?;
-            if step == 1 {
-                codec.decompress(data, w, h, &mut pixels);
-            } else {
-                sample_blocks(codec, data, w, step, width, &mut pixels);
-            }
-            size
-        } else {
-            // Legacy D3DFMT_A8R8G8B8, X8R8G8B8 and A8 surfaces may have row padding.
-            let format = u32::from_le_bytes(read(&self.data, texture.offset + 0x58)?);
-            let channels = match format {
-                21 | 22 => 4,
-                28 => 1,
-                _ => anyhow::bail!("Unsupported preview format"),
-            };
-            ensure!(
-                texture.stride >= w * channels,
-                "Invalid uncompressed stride"
-            );
-            let size = h * texture.stride;
-            let data = self
-                .data
-                .get(start..start + size)
-                .context("Incomplete texture")?;
-            for (line, out) in data
-                .chunks_exact(texture.stride)
-                .step_by(step)
-                .zip(pixels.chunks_exact_mut(width * 4))
-            {
-                for (p, d) in line
-                    .chunks_exact(channels)
-                    .step_by(step)
-                    .zip(out.as_chunks_mut::<4>().0)
-                {
-                    let color = match format {
-                        28 => [255, 255, 255, p[0]],
-                        21 => [p[2], p[1], p[0], p[3]],
-                        _ => [p[2], p[1], p[0], 255],
-                    };
-                    d.copy_from_slice(&color);
-                }
-            }
-            size
-        };
-        Ok(crate::PixelsPreview {
-            width,
-            height,
-            pixels,
-            bytes,
-        })
+        decode_surface(
+            &texture.info,
+            texture.stride,
+            self.data.get(start..).context("Missing pixel data")?,
+            limit,
+        )
     }
+}
+fn decode_surface(
+    info: &TextureInfo,
+    stride: usize,
+    data: &[u8],
+    limit: usize,
+) -> Result<crate::PixelsPreview> {
+    let (w, h) = (info.width as usize, info.height as usize);
+    ensure!(
+        w > 0 && h > 0 && w * h <= 16_777_216,
+        "Preview limited to 16 megapixels"
+    );
+
+    ensure!(limit > 0, "Invalid preview size");
+    let step = w.max(h).div_ceil(limit);
+    let width = w.div_ceil(step);
+    let height = h.div_ceil(step);
+    let mut pixels = vec![0; width * height * 4];
+    let bytes = if let Some(codec) = block_format(&info.format) {
+        let size = codec.compressed_size(w, h);
+        let data = data.get(..size).context("Incomplete texture")?;
+        if step == 1 {
+            codec.decompress(data, w, h, &mut pixels);
+        } else {
+            sample_blocks(codec, data, w, step, width, &mut pixels);
+        }
+        size
+    } else {
+        // Legacy D3DFMT_A8R8G8B8, X8R8G8B8 and A8 surfaces may have row padding.
+        let format = u32::from_le_bytes(read(info.format.as_bytes(), 0)?);
+        let channels = match format {
+            21 | 22 => 4,
+            28 => 1,
+            _ => anyhow::bail!("Unsupported preview format"),
+        };
+        ensure!(stride >= w * channels, "Invalid uncompressed stride");
+        let size = h * stride;
+        let data = data.get(..size).context("Incomplete texture")?;
+        for (line, out) in data
+            .chunks_exact(stride)
+            .step_by(step)
+            .zip(pixels.chunks_exact_mut(width * 4))
+        {
+            for (p, d) in line
+                .chunks_exact(channels)
+                .step_by(step)
+                .zip(out.as_chunks_mut::<4>().0)
+            {
+                let color = match format {
+                    28 => [255, 255, 255, p[0]],
+                    21 => [p[2], p[1], p[0], p[3]],
+                    _ => [p[2], p[1], p[0], 255],
+                };
+                d.copy_from_slice(&color);
+            }
+        }
+        size
+    };
+    Ok(crate::PixelsPreview {
+        width,
+        height,
+        pixels,
+        bytes,
+    })
 }
 
 impl WeaponPackProject {
@@ -989,22 +1307,20 @@ impl WeaponPackProject {
         halves: u8,
         compression: TextureCompression,
     ) -> Result<(TextureResize, crate::PixelsPreview, crate::PixelsPreview)> {
+        let session = self.resize_session(folder, asset)?;
+        let before = session.before(index)?;
+        let (plan, after) = session.preview(index, halves, compression)?;
+        Ok((plan, before, after))
+    }
+    pub fn resize_session(&self, folder: &Path, asset: &str) -> Result<ResizeSession> {
         asset_name(asset)?;
         ensure!(self.assets.contains(asset), "Unknown asset");
-        let mut r = Resource::load(&folder.join("assets").join(asset))?;
-        let before = r.thumbnail(index)?;
-        let plan = r.prepare_resize(asset, index, halves, compression)?;
-        plan.patch(&mut r);
-        let graphics = r.data.len() - r.system;
-        let after = Resource::from_data(
-            r.header,
-            r.data,
-            r.system,
-            graphics,
-            asset.to_ascii_lowercase().ends_with(".ydr"),
-        )?
-        .thumbnail(index)?;
-        Ok((plan, before, after))
+        let resource = Resource::load(&folder.join("assets").join(asset))?;
+        Ok(ResizeSession {
+            asset: asset.to_owned(),
+            signature: resource.signature(),
+            resource,
+        })
     }
 
     pub fn apply_resize(&self, folder: &Path, plan: TextureResize) -> Result<Vec<TextureInfo>> {
@@ -1033,7 +1349,7 @@ impl WeaponPackProject {
         );
         let mut resource = Resource::load(&folder.join("assets").join(name))?;
         let before = resource.thumbnail(index)?;
-        if !resource.optimise(index, compression, reduction)? {
+        if !resource.optimise(index, compression, reduction, false)? {
             return Ok((before.clone(), before));
         }
         let system = resource.system;
@@ -1085,6 +1401,51 @@ mod tests {
     }
 
     #[test]
+    fn single_level_batch_resizes_and_compacts() -> Result<()> {
+        let mut r = single_level_fixture();
+        assert!(r.optimise(0, TextureCompression::Keep, 50, true)?);
+        assert_eq!(u16::from_le_bytes(read(&r.data, 0x50)?), 512);
+        assert_eq!(r.data[0x5d], 8);
+        r.data[8..16].copy_from_slice(&0x5000_0100u64.to_le_bytes());
+        r.data[0x108] = 1;
+        r.data[0x109] = 4;
+        r.compact_dictionary()?;
+        assert_eq!(r.data[0x109], 1);
+        assert_eq!(r.data.len() - r.system, 262144);
+        assert_eq!(
+            ydr::page_size(u32::from_le_bytes(read(&r.header, 12)?)),
+            262144
+        );
+        Ok(())
+    }
+    #[test]
+    fn compact_preserves_two_surfaces_and_skips_unknown_data() -> Result<()> {
+        let mut r = single_level_fixture();
+        r.textures.push(Texture {
+            offset: 0x100,
+            graphics: 65536,
+            info: r.textures[0].info.clone(),
+            stride: 64,
+            block: Some(8),
+        });
+        for pos in [0, 0x100] {
+            r.data[pos + 0x50..pos + 0x58].copy_from_slice(&[128, 0, 128, 0, 1, 0, 64, 0]);
+            r.data[pos + 0x58..pos + 0x5c].copy_from_slice(b"DXT1");
+            r.data[pos + 0x5d] = 1;
+        }
+        r.data[512..512 + 8192].fill(1);
+        r.data[512 + 65536..512 + 65536 + 8192].fill(2);
+        r.data[512 + 9000] = 3;
+        r.compact_dictionary()?;
+        assert_eq!(r.data.len(), 512 + (1 << 20));
+        r.data[512 + 9000] = 0;
+        r.compact_dictionary()?;
+        assert_eq!(r.data.len(), 512 + 16384);
+        assert_eq!(u64::from_le_bytes(read(&r.data, 0x170)?), 0x6000_2000);
+        assert!(r.data[512 + 8192..].iter().all(|b| *b == 2));
+        Ok(())
+    }
+    #[test]
     fn map_decode_prefers_authored_mips_and_falls_back_on_truncation() -> Result<()> {
         let mut res = single_level_fixture();
         res.textures[0].info.levels = 2;
@@ -1105,8 +1466,13 @@ mod tests {
             .into_iter()
             .enumerate()
         {
-            let resize =
-                r.prepare_resize("fixture.ytd", 0, step as u8, TextureCompression::Keep)?;
+            let resize = r.prepare_resize(
+                "fixture.ytd",
+                0,
+                step as u8,
+                TextureCompression::Keep,
+                r.signature(),
+            )?;
             assert_eq!(u16::from_le_bytes(read(&resize.metadata, 0)?), size);
             assert_eq!(u16::from_le_bytes(read(&resize.metadata, 2)?), size);
             assert_eq!(

@@ -5,13 +5,76 @@ use quick_xml::{
 };
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+use std::sync::Arc;
+
+// Project snapshots share untouched XML branches. Mutation copies only the path being edited.
+#[derive(Clone, Default, Debug, Eq, Deserialize)]
+#[serde(from = "Vec<Node>")]
+pub struct Children(Option<Arc<Vec<Node>>>);
+impl PartialEq for Children {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+impl std::hash::Hash for Children {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+impl Serialize for Children {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.as_slice().serialize(serializer)
+    }
+}
+impl std::ops::Deref for Children {
+    type Target = Vec<Node>;
+    fn deref(&self) -> &Self::Target {
+        static EMPTY: Vec<Node> = Vec::new();
+        self.0.as_deref().unwrap_or(&EMPTY)
+    }
+}
+impl std::ops::DerefMut for Children {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(self.0.get_or_insert_with(Default::default))
+    }
+}
+impl From<Vec<Node>> for Children {
+    fn from(nodes: Vec<Node>) -> Self {
+        Self((!nodes.is_empty()).then(|| Arc::new(nodes)))
+    }
+}
+impl IntoIterator for Children {
+    type Item = Node;
+    type IntoIter = std::vec::IntoIter<Node>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0
+            .map(Arc::unwrap_or_clone)
+            .unwrap_or_default()
+            .into_iter()
+    }
+}
+impl<'a> IntoIterator for &'a Children {
+    type Item = &'a Node;
+    type IntoIter = std::slice::Iter<'a, Node>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+impl<'a> IntoIterator for &'a mut Children {
+    type Item = &'a mut Node;
+    type IntoIter = std::slice::IterMut<'a, Node>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct Node {
     pub tag: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attributes: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub children: Vec<Node>,
+    pub children: Children,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
 }
@@ -21,7 +84,7 @@ impl Node {
         Self {
             tag: tag.into(),
             attributes: vec![],
-            children: vec![],
+            children: Children::default(),
             text: String::new(),
         }
     }
@@ -185,4 +248,21 @@ impl Node {
         }
         Ok(())
     }
+}
+
+#[test]
+fn snapshots_share_unedited_branches() -> Result<()> {
+    let original = Node::parse("<root><a><x/></a><b><y/></b></root>")?;
+    let mut copy = original.clone();
+    assert!(Arc::ptr_eq(
+        original.children.0.as_ref().unwrap(),
+        copy.children.0.as_ref().unwrap()
+    ));
+    copy.children[0].children[0].text = "edit".into();
+    assert!(original.children[0].children[0].text.is_empty());
+    assert!(Arc::ptr_eq(
+        original.children[1].children.0.as_ref().unwrap(),
+        copy.children[1].children.0.as_ref().unwrap()
+    ));
+    Ok(())
 }

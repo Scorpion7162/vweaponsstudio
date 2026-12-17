@@ -4,6 +4,20 @@ pub fn startup_log_path() -> std::path::PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("vweapons-studio-portable-launch.log"))
 }
 
+pub fn log_error(message: &str) {
+    use std::sync::{OnceLock, mpsc};
+    static LOG: OnceLock<mpsc::SyncSender<String>> = OnceLock::new();
+    let sender = LOG.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<String>(64);
+        std::thread::spawn(move || {
+            for message in rx {
+                log_startup(&message);
+            }
+        });
+        tx
+    });
+    let _ = sender.try_send(message.to_owned());
+}
 pub fn log_startup(stage: &str) {
     use std::io::Write;
     if let Ok(mut log) = std::fs::OpenOptions::new()

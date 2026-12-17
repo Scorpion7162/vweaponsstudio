@@ -179,7 +179,7 @@ pub(super) enum Menu {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum Drawer {
-    Changes(String),
+    Changes(SharedString),
     SelectedXml,
     File(String),
     Validation,
@@ -673,7 +673,7 @@ impl Editor {
             return;
         }
         let text = match drawer {
-            Drawer::Changes(text) => text.clone(),
+            Drawer::Changes(text) => text.to_string(),
             Drawer::SelectedXml => self
                 .selected_xml()
                 .unwrap_or_else(|| "Select an entry to preview its XML.".into()),
@@ -687,11 +687,11 @@ impl Editor {
             }
             Drawer::Validation => self.diagnostics.join("\n"),
         };
-        let lines: Vec<_> = text.lines().map(str::to_owned).collect();
+        let lines: Vec<_> = text.lines().map(PreviewLine::new).collect();
         let widest = lines
             .iter()
             .enumerate()
-            .max_by_key(|(_, line)| line.len())
+            .max_by_key(|(_, line)| line.source.len())
             .map_or(0, |(index, _)| index);
         self.preview = Some((drawer.clone(), std::sync::Arc::new(lines), widest));
     }
@@ -818,7 +818,7 @@ impl Editor {
                                     |this, _, _, cx| {
                                         if let Some((_, lines, _)) = &this.preview {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
-                                                lines.join("\n"),
+                                                lines.iter().map(|line|line.source.as_str()).collect::<Vec<_>>().join("\n"),
                                             ));
                                             this.status = "Preview copied".into();
                                             cx.notify();
@@ -837,7 +837,7 @@ impl Editor {
                 uniform_list("drawer-scroll", lines.len(), move |range, _, _| {
                     range
                         .map(|index| {
-                            let line = &lines[index];
+                            let line = &lines[index].source;
                             let color = if line.trim_start().starts_with('<')
                                 || line.contains(" → ") || line.starts_with("Duplicate ·") || line.starts_with("Missing ·") || line.trim_start().starts_with("data_file")
                             {
@@ -858,7 +858,7 @@ impl Editor {
                                         .text_color(rgb(theme_color(MUTED)))
                                         .child((index + 1).to_string()),
                                 )
-                                .child(div().text_color(rgb(color)).child(highlight_line(line)))
+                                .child(div().text_color(rgb(color)).child(lines[index].styled()))
                         })
                         .collect()
                 })
@@ -922,28 +922,45 @@ impl Render for IssueTooltip {
             )
     }
 }
-fn highlight_line(line: &str) -> StyledText {
-    let text = line.replace(' ', "\u{00a0}");
-    let mut spans = Vec::new();
-    let mut open = None;
-    for (index, ch) in text.char_indices() {
-        match open {
-            Some((quote, start)) if ch == quote => {
-                spans.push((
-                    start..index + 1,
-                    HighlightStyle {
-                        color: Some(rgb(0xb3d89d).into()),
-                        ..Default::default()
-                    },
-                ));
-                open = None;
-            }
-            None if matches!(ch, '\'' | '"') => open = Some((ch, index)),
-            _ => {}
+pub(super) struct PreviewLine {
+    source: String,
+    styled: std::sync::OnceLock<(SharedString, Vec<std::ops::Range<usize>>)>,
+}
+impl PreviewLine {
+    fn new(line: &str) -> Self {
+        Self {
+            source: line.to_owned(),
+            styled: Default::default(),
         }
     }
+    fn styled(&self) -> StyledText {
+        let (text, spans) = self.styled.get_or_init(|| {
+            let text = self.source.replace(' ', "\u{00a0}");
+            let mut spans = Vec::new();
+            let mut open = None;
+            for (index, ch) in text.char_indices() {
+                match open {
+                    Some((quote, start)) if ch == quote => {
+                        spans.push(start..index + 1);
+                        open = None;
+                    }
+                    None if matches!(ch, '\'' | '"') => open = Some((ch, index)),
+                    _ => {}
+                }
+            }
 
-    StyledText::new(text).with_highlights(spans)
+            (text.into(), spans)
+        });
+        StyledText::new(text.clone()).with_highlights(spans.iter().cloned().map(|range| {
+            (
+                range,
+                HighlightStyle {
+                    color: Some(rgb(0xb3d89d).into()),
+                    ..Default::default()
+                },
+            )
+        }))
+    }
 }
 const SOUND_SETS: &[(&str, &str)] = &[
     ("", "None"),
@@ -1383,7 +1400,6 @@ impl Editor {
         if session.text() != next && number.is_finite() {
             session.set_value(next);
             scrub.moved = true;
-            self.preview = None;
             cx.notify();
         }
     }
@@ -1454,9 +1470,7 @@ impl Editor {
                             if event.click_count == 2 {
                                 this.panes.preferred[side] = Panes::default().preferred[side];
                                 this.persist_layout(cx);
-                                if this.panes.drag.take().is_some() {
-                                    this.persist_layout(cx);
-                                }
+                                this.panes.drag = None;
                                 cx.stop_propagation();
                                 cx.notify();
                                 return;
@@ -1523,7 +1537,11 @@ impl Editor {
 
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.flush_preferences(cx);
         self.navigation.clear();
+        if !self.dialogs.settings_open {
+            self.detected_paths = None;
+        }
         PALETTE.with(|cell| cell.set((self.preferences.theme, self.preferences.accent)));
         let drawer = self.dialogs.drawer.clone();
         self.update_preview(drawer.as_ref());

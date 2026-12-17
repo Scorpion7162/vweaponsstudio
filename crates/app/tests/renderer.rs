@@ -87,6 +87,10 @@ fn gpu_controls_and_readback() -> Result<()> {
         Ok(img.pixels)
     };
     let lit = draw(&o)?;
+    o.lod = Some(1);
+    assert_eq!(lit, draw(&o)?);
+    o.lod = None;
+    assert_eq!(lit, draw(&o)?);
     assert!(
         lit.as_chunks::<4>()
             .0
@@ -407,6 +411,7 @@ fn native_display_rows_and_1440p_latency() -> Result<()> {
         if frame >= 5 {
             times.push(start.elapsed());
         }
+        assert!(!report.parts.is_empty() && !report.materials.is_empty());
         assert_eq!(report.size, options.size);
         assert_eq!(image.pixels.len(), 2560 * 1440 * 4);
     }

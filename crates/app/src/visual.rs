@@ -20,7 +20,7 @@ pub enum Panel {
 pub struct Viewer {
     pub panel: Option<Panel>,
     pub detail: Option<usize>,
-    pub clips: Vec<Vec<vweapons_renderer::Pose>>,
+    pub clips: Arc<Vec<Vec<vweapons_renderer::Pose>>>,
     pub clip: usize,
     pub playing: bool,
     scale: f32,
@@ -65,7 +65,7 @@ pub struct Comparison {
     pub drag: Option<Bounds<Pixels>>,
     pub pending: bool,
     pub error: Option<String>,
-    asset: String,
+    session: Arc<vweapons_core::ResizeSession>,
 }
 
 fn image(mut raw: PixelsPreview) -> Result<Arc<RenderImage>> {
@@ -103,20 +103,16 @@ impl Editor {
         if v.pending {
             return;
         }
-        let Some((folder, project)) = self.project.clone() else {
-            return;
-        };
+        let session = v.session.clone();
         v.pending = true;
         v.error = None;
         let identity = v.before.clone();
-        let (asset, index, step, mode) =
-            (v.asset.clone(), v.plan.info.index, v.halves, v.compression);
+        let (index, step, mode) = (v.plan.info.index, v.halves, v.compression);
         let task = cx.background_spawn(async move {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let (plan, before, after) =
-                    project.preview_resize(&folder, &asset, index, step, mode)?;
-                let bytes = (before.bytes, after.bytes);
-                Ok::<_, anyhow::Error>((plan, image(before)?, image(after)?, bytes))
+                let (plan, after) = session.preview(index, step, mode)?;
+                let bytes = after.bytes;
+                Ok::<_, anyhow::Error>((plan, image(after)?, bytes))
             }))
             .unwrap_or_else(|_| Err(anyhow::anyhow!("Texture preview failed")))
         });
@@ -135,11 +131,10 @@ impl Editor {
                     return;
                 }
                 match result {
-                    Ok((plan, before, after, bytes)) => {
-                        v.before = before;
+                    Ok((plan, after, bytes)) => {
                         v.after = after;
                         v.plan = plan;
-                        v.bytes = bytes;
+                        v.bytes.1 = bytes;
                     }
                     Err(err) => v.error = Some(err.to_string()),
                 }
@@ -186,13 +181,14 @@ impl Editor {
             let view = if let Some(index) = texture {
                 let halves = u8::from(max_halves > 0);
                 let compression = TextureCompression::Keep;
-                let (plan, before, after) =
-                    project.preview_resize(&folder, &name, index, halves, compression)?;
+                let session = Arc::new(project.resize_session(&folder, &name)?);
+                let before = session.before(index)?;
+                let (plan, after) = session.preview(index, halves, compression)?;
                 Visual::Compare(Box::new(Comparison {
                     bytes: (before.bytes, after.bytes),
                     before: image(before)?,
                     after: image(after)?,
-                    asset: name,
+                    session,
                     plan,
                     halves,
                     compression,
@@ -224,7 +220,7 @@ impl Editor {
                     frame: native_image(img)?,
                     panel: None,
                     detail: None,
-                    clips: vec![],
+                    clips: Default::default(),
                     clip: 0,
                     playing: false,
                     scale: 1.,
@@ -444,8 +440,10 @@ impl Editor {
                 let side = (294. * window.scale_factor()).ceil().clamp(384., 1024.) as u32;
                 [side, side]
             };
-            let size = if v.playing {
-                size.map(|n| ((n as f32 * v.scale) as u32).max(16))
+            let size = if v.playing || v.drag.is_some() {
+                let scale = if v.playing { v.scale } else { 1.0 };
+                let scale = scale.min(1280. / size[0] as f32).min(720. / size[1] as f32);
+                size.map(|n| ((n as f32 * scale) as u32).max(16))
             } else {
                 size
             };
@@ -489,13 +487,18 @@ fn export_png(
             if transparent && pixel[3] > 0 && pixel[3] < 255 {
                 let alpha = f32::from(pixel[3]) / 255.;
                 for c in &mut pixel[..3] {
-                    let value = f32::from(*c) / 255.;
-                    let linear = if value <= 0.04045 {
-                        value / 12.92
-                    } else {
-                        ((value + 0.055) / 1.055).powf(2.4)
-                    };
-                    let straight = (linear / alpha).min(1.);
+                    static LINEAR: std::sync::LazyLock<[f32; 256]> =
+                        std::sync::LazyLock::new(|| {
+                            std::array::from_fn(|i| {
+                                let value = i as f32 / 255.;
+                                if value <= 0.04045 {
+                                    value / 12.92
+                                } else {
+                                    ((value + 0.055) / 1.055).powf(2.4)
+                                }
+                            })
+                        });
+                    let straight = (LINEAR[*c as usize] / alpha).min(1.);
                     let srgb = if straight <= 0.0031308 {
                         straight * 12.92
                     } else {
@@ -695,14 +698,7 @@ impl Editor {
                     "Invalid library or oversized animation"
                 );
                 editor.job = Some(Box::new(move || {
-                    let clips = bridge(
-                        &dll,
-                        include_str!("animation.ps1"),
-                        &[("VWS_CLIP", path.as_os_str()), ("VWS_TAGS", tags.as_ref())],
-                    )?
-                    .lines()
-                    .map(serde_json::from_str)
-                    .collect::<serde_json::Result<Vec<Vec<vweapons_renderer::Pose>>>>()?;
+                    let clips = load_animation(&path, &dll, &tags)?;
                     ensure!(
                         !clips.is_empty() && clips.iter().all(|c| !c.is_empty()),
                         "No matching animation tracks"
@@ -724,11 +720,80 @@ impl Editor {
 }
 
 #[cfg(windows)]
+fn load_animation(
+    path: &std::path::Path,
+    dll: &std::path::Path,
+    tags: &str,
+) -> Result<Arc<Vec<Vec<vweapons_renderer::Pose>>>> {
+    type Source = (PathBuf, std::time::SystemTime, u64);
+    type Clips = Arc<Vec<Vec<vweapons_renderer::Pose>>>;
+    type Key = (Source, Source, String);
+    static CACHE: Mutex<Option<(Key, Clips)>> = Mutex::new(None);
+    let source = |path: &std::path::Path| -> Result<Source> {
+        let meta = path.metadata()?;
+        Ok((path.to_owned(), meta.modified()?, meta.len()))
+    };
+    let key = (source(path)?, source(dll)?, tags.to_string());
+    if let Some((old, clips)) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && old == &key
+    {
+        return Ok(clips.clone());
+    }
+    let clips = Arc::new(parse_clips(&bridge(
+        dll,
+        include_str!("animation.ps1"),
+        &[("VWS_CLIP", path.as_os_str()), ("VWS_TAGS", tags.as_ref())],
+    )?)?);
+    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, clips.clone()));
+    Ok(clips)
+}
+#[cfg(windows)]
+fn parse_clips(mut data: &[u8]) -> Result<Vec<Vec<vweapons_renderer::Pose>>> {
+    let mut clips = Vec::new();
+    let mut remaining = 120_000;
+    while !data.is_empty() {
+        ensure!(data.len() >= 8, "Truncated animation header");
+        let count = u32::from_le_bytes(data[..4].try_into()?) as usize;
+        let tracks = u32::from_le_bytes(data[4..8].try_into()?) as usize;
+        data = &data[8..];
+        ensure!(
+            (1..=3600).contains(&count)
+                && (1..=3072).contains(&tracks)
+                && count * tracks <= remaining
+                && count * tracks * 19 <= data.len(),
+            "Invalid animation dimensions"
+        );
+        remaining -= count * tracks;
+        let (clip, rest) = data.split_at(count * tracks * 19);
+        data = rest;
+        let mut frames = Vec::with_capacity(count);
+        for frame in clip.chunks_exact(tracks * 19) {
+            let mut pose = Vec::with_capacity(tracks);
+            for record in frame.as_chunks::<19>().0 {
+                let values =
+                    std::array::from_fn(|i| f32::from_le_bytes(record[3..].as_chunks::<4>().0[i]));
+                ensure!(
+                    record[2] <= 2 && values.iter().all(|v| v.is_finite()),
+                    "Invalid animation sample"
+                );
+                pose.push((
+                    u16::from_le_bytes(record[..2].try_into()?),
+                    record[2],
+                    values,
+                ));
+            }
+            frames.push(pose);
+        }
+        clips.push(frames);
+    }
+    Ok(clips)
+}
+#[cfg(windows)]
 fn bridge(
     dll: &std::path::Path,
     script: &str,
     values: &[(&str, &std::ffi::OsStr)],
-) -> Result<String> {
+) -> Result<Vec<u8>> {
     use std::io::{Read, Seek};
     use std::time::{Duration, Instant};
     let mut out = tempfile::tempfile()?;
@@ -753,7 +818,7 @@ fn bridge(
             let _ = child.wait();
             anyhow::bail!("CodeWalker operation exceeded the time or output limit");
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(25));
     };
     if !status.success() {
         err.rewind()?;
@@ -769,14 +834,29 @@ fn bridge(
         "Animation data too large"
     );
     out.rewind()?;
-    let mut text = String::new();
-    out.read_to_string(&mut text)?;
+    let mut text = Vec::new();
+    out.read_to_end(&mut text)?;
     Ok(text)
 }
 
 #[cfg(all(test, windows))]
 mod bridge_tests {
     use super::bridge;
+    #[test]
+    fn binary_frames_are_bounded() -> anyhow::Result<()> {
+        let mut sample = vec![1, 0, 0, 0, 1, 0, 0, 0, 42, 0, 1];
+        for v in [0f32, 0., 0., 1.] {
+            sample.extend(v.to_le_bytes());
+        }
+        assert_eq!(
+            super::parse_clips(&sample)?[0][0][0],
+            (42, 1, [0., 0., 0., 1.])
+        );
+        assert!(super::parse_clips(&sample[..26]).is_err());
+        sample[0] = 0;
+        assert!(super::parse_clips(&sample).is_err());
+        Ok(())
+    }
     use anyhow::{Context, Result};
     use std::path::PathBuf;
     #[test]
@@ -795,9 +875,7 @@ mod bridge_tests {
             include_str!("animation.ps1"),
             &[("VWS_CLIP", clip.as_os_str()), ("VWS_TAGS", "0".as_ref())],
         )?;
-        let frames: Vec<Vec<(u16, u8, [f32; 4])>> =
-            serde_json::from_str(result.lines().next().context("No animation")?)?;
-        assert!(!frames.is_empty());
+        assert!(!super::parse_clips(&result)?.is_empty());
         let staging = tempfile::tempdir()?;
         let result = bridge(
             &dll,
@@ -807,7 +885,7 @@ mod bridge_tests {
                 ("VWS_TEXTURE_CACHE", staging.path().as_os_str()),
             ],
         )?;
-        let count = result.trim().parse::<usize>()?;
+        let count = std::str::from_utf8(&result)?.trim().parse::<usize>()?;
         assert!(count > 0);
         vweapons_core::Mesh::index_library(staging.path())?;
         let mut session = vweapons_renderer::Session::with_executable(var("VWS_TEST_EXE")?);
@@ -842,6 +920,32 @@ mod bridge_tests {
         );
         Ok(())
     }
+}
+
+pub fn recent_summary(folder: &std::path::Path) -> Result<(String, usize)> {
+    let Some(path) = thumb_path(folder).map(|p| p.with_extension("summary")) else {
+        return WeaponPackProject::summary(folder);
+    };
+    let stamp = project_tools::stamp(folder);
+    if stamp.is_some()
+        && path.metadata().is_ok_and(|m| m.len() < 65536)
+        && let Ok(bytes) = std::fs::read(&path)
+        && let Ok((old, summary)) =
+            serde_json::from_slice::<(project_tools::Stamp, (String, usize))>(&bytes)
+        && old == stamp
+    {
+        return Ok(summary);
+    }
+    let summary = WeaponPackProject::summary(folder)?;
+    if let Some(parent) = path.parent()
+        && stamp.is_some()
+        && std::fs::create_dir_all(parent).is_ok()
+        && let Ok(mut temp) = tempfile::NamedTempFile::new_in(parent)
+        && serde_json::to_writer(&mut temp, &(stamp, &summary)).is_ok()
+    {
+        let _ = temp.persist(path);
+    }
+    Ok(summary)
 }
 
 fn thumb_path(folder: &std::path::Path) -> Option<PathBuf> {

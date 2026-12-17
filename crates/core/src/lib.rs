@@ -1,5 +1,5 @@
 mod preview;
-pub use preview::{Bone, Material, Mesh, Part, PixelsPreview};
+pub use preview::{BlockMap, Bone, Material, Mesh, Part, PixelsPreview};
 mod export;
 pub use export::{ExportProgress, ExportSummary, rollback_export};
 mod builder;
@@ -7,7 +7,7 @@ mod resource;
 mod textures;
 mod xml;
 mod ydr;
-pub use textures::{TextureCompression, TextureInfo, TextureResize};
+pub use textures::{ResizeSession, TextureCompression, TextureInfo, TextureResize};
 
 use anyhow::{Context, Result, ensure};
 pub use builder::{Archetype, BaseWeapon};
@@ -19,7 +19,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
 };
-pub use xml::Node;
+pub use xml::{Children, Node};
 
 // Text documents are parsed in memory. Binary streaming assets are handled separately.
 const DOCUMENT_LIMIT: u64 = 256 * 1024 * 1024;
@@ -40,7 +40,7 @@ pub fn read_document(path: &Path) -> std::io::Result<Vec<u8>> {
     if !info.is_file() || info.len() > DOCUMENT_LIMIT {
         return Err(invalid());
     }
-    let mut bytes = Vec::with_capacity(info.len().min(1024 * 1024) as usize);
+    let mut bytes = Vec::with_capacity(info.len().min(16 * 1024 * 1024) as usize + 1);
     file.take(DOCUMENT_LIMIT + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > DOCUMENT_LIMIT {
         return Err(invalid());
@@ -193,8 +193,7 @@ impl WeaponPackProject {
             serde_json::from_slice::<Self>(&bytes)
                 .context("This metadata is too deeply nested to reopen. The existing project has not been replaced")?;
         }
-        if retain == 0
-            && let Some(current) = current.as_mut()
+        if let Some(current) = current.as_mut()
             && current_size == Some(bytes.len() as u64)
         {
             let mut buffer = [0; 64 * 1024];
@@ -209,20 +208,58 @@ impl WeaponPackProject {
         }
         drop(current);
         if retain > 0 && manifest.is_file() {
-            let old = read_document(&manifest)?;
-            if old == bytes {
-                Self::ensure_launcher(folder);
-                return Ok(false);
-            }
             let backups = folder.join(".backups");
             fs::create_dir_all(&backups)?;
+            let meta = fs::symlink_metadata(&manifest)?;
+            ensure!(
+                meta.is_file() && meta.len() <= DOCUMENT_LIMIT,
+                "Invalid project backup"
+            );
+            let latest = backups.join("project-1.json");
             for i in (2..=retain).rev() {
                 let previous = backups.join(format!("project-{}.json", i - 1));
                 if previous.is_file() {
                     fs::rename(previous, backups.join(format!("project-{i}.json")))?;
                 }
             }
-            atomic_write(&backups.join("project-1.json"), &old)?;
+            // Preserve the previous manifest during replacement where supported.
+
+            #[cfg(windows)]
+            if !latest.exists() && !latest.is_symlink() && !backups.is_symlink() {
+                use std::os::windows::ffi::OsStrExt;
+                let mut staged = tempfile::NamedTempFile::new_in(folder)?;
+                staged.write_all(&bytes)?;
+                staged.as_file().sync_all()?;
+                let staged = staged.into_temp_path();
+                let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+                let (dst, src, old) = (wide(&manifest), wide(&staged), wide(&latest));
+                // SAFETY: all three paths are NUL-terminated and live throughout this call.
+                if unsafe {
+                    windows_sys::Win32::Storage::FileSystem::ReplaceFileW(
+                        dst.as_ptr(),
+                        src.as_ptr(),
+                        old.as_ptr(),
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                    )
+                } != 0
+                {
+                    Self::ensure_launcher(folder);
+                    return Ok(true);
+                }
+                let error = std::io::Error::last_os_error();
+                if !manifest.exists() && latest.is_file() {
+                    fs::rename(&latest, &manifest)?;
+                }
+                if !matches!(error.raw_os_error(), Some(1 | 5 | 50 | 120)) {
+                    return Err(error.into());
+                }
+            }
+            let mut backup = tempfile::NamedTempFile::new_in(&backups)?;
+            std::io::copy(&mut fs::File::open(&manifest)?, backup.as_file_mut())?;
+            backup.as_file().sync_all()?;
+            backup.persist(latest)?;
         }
         atomic_write(&manifest, &bytes)?;
         Self::ensure_launcher(folder);
@@ -255,7 +292,7 @@ impl WeaponPackProject {
         );
         let assets = folder.join("assets");
         let mut staged = tempfile::NamedTempFile::new_in(&assets)?;
-        std::io::copy(&mut fs::File::open(source)?, &mut staged)?;
+        std::io::copy(&mut fs::File::open(source)?, staged.as_file_mut())?;
         staged.as_file().sync_all()?;
         staged.persist(assets.join(target))?;
         Ok(())
@@ -291,7 +328,7 @@ impl WeaponPackProject {
             }
         } else {
             let mut staged = tempfile::NamedTempFile::new_in(&assets)?;
-            std::io::copy(&mut fs::File::open(source)?, &mut staged)?;
+            std::io::copy(&mut fs::File::open(source)?, staged.as_file_mut())?;
             staged.persist_noclobber(destination)?;
         }
         self.assets.insert(name.into());

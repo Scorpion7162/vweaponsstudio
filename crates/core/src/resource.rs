@@ -313,6 +313,33 @@ fn merge(target: &mut Node, incoming: Node, path: &str) -> Result<()> {
         "/MovementModes" | "/MovementModes/Item/MovementModes" | "/MovementModeUnholsterData"
     );
     let use_index = target.children.len() + incoming.children.len() > 16;
+    let plain_items =
+        !named_mode && !matches!(path, "/SlotNavigateOrder" | "/SlotBestOrder" | "/Infos");
+    if plain_items
+        && incoming
+            .children
+            .iter()
+            .all(|n| n.tag == "Item" && n.attr("key").is_none())
+    {
+        if use_index && incoming.children.len() > 1 {
+            let mut seen = std::collections::HashSet::new();
+            seen.extend(target.children.iter());
+            let mut additions = Vec::new();
+            for child in &incoming.children {
+                if seen.insert(child) {
+                    additions.push(child.clone());
+                }
+            }
+            target.children.extend(additions);
+        } else {
+            for child in incoming.children {
+                if !target.children.contains(&child) {
+                    target.children.push(child);
+                }
+            }
+        }
+        return Ok(());
+    }
     let mut tag_index = std::collections::HashMap::<String, usize>::new();
     let mut key_index = std::collections::HashMap::<String, usize>::new();
     let mut name_index = std::collections::HashMap::<String, usize>::new();
@@ -331,7 +358,6 @@ fn merge(target: &mut Node, incoming: Node, path: &str) -> Result<()> {
         }
     }
     for child in incoming.children {
-        let child_path = format!("{path}/{}", child.tag);
         let existing_idx = if use_index && child.tag != "Item" {
             tag_index.get(&child.tag).copied()
         } else if use_index && let Some(key) = child.attr("key") {
@@ -369,6 +395,7 @@ fn merge(target: &mut Node, incoming: Node, path: &str) -> Result<()> {
             })
         };
         if let Some(idx) = existing_idx {
+            let child_path = format!("{path}/{}", child.tag);
             merge(&mut target.children[idx], child, &child_path)?;
         } else if !target.children.contains(&child) {
             let new_idx = target.children.len();
@@ -409,6 +436,7 @@ fn normalize_slots(root: &mut Node) -> Result<()> {
         .filter(|node| matches!(node.tag.as_str(), "SlotNavigateOrder" | "SlotBestOrder"))
     {
         let mut used = BTreeSet::new();
+        let mut next_order = BTreeMap::new();
         let mut names = BTreeSet::new();
         for group in &mut section.children {
             for item in list(group, "WeaponSlots") {
@@ -425,10 +453,12 @@ fn normalize_slots(root: &mut Node) -> Result<()> {
                     && let Some((_, value)) =
                         order.attributes.iter_mut().find(|(key, _)| key == "value")
                 {
-                    let mut number: u32 = value.parse()?;
+                    let requested: u32 = value.parse()?;
+                    let mut number = *next_order.get(&requested).unwrap_or(&requested);
                     while !used.insert(number) {
                         number = number.checked_add(1).context("Slot order overflow")?;
                     }
+                    next_order.insert(requested, number.saturating_add(1));
                     *value = number.to_string();
                 }
             }
@@ -885,14 +915,50 @@ impl WeaponPackProject {
             zip.start_file(path, file_options)?;
             zip.write_all(contents.as_bytes())?;
         }
-        for asset in &self.assets {
-            asset_name(asset)?;
-            let file = fs::File::open(project_folder.join("assets").join(asset))
-                .with_context(|| format!("Opening project asset {asset}"))?;
-            progress.step()?;
-            zip.start_file(format!("stream/{asset}"), file_options)?;
-            progress.copy(file, &mut zip)?;
-        }
+        // Overlap disk reads with ZIP checksums and writes. Recycle three
+        // buffers so large assets never have to fit in memory.
+        std::thread::scope(|scope| -> Result<()> {
+            use std::io::Read;
+            use std::sync::mpsc::sync_channel;
+            let (recycle, free) = sync_channel(3);
+            let (send, ready) = sync_channel(3);
+            for _ in 0..3 {
+                recycle.send(vec![0u8; 512 * 1024])?;
+            }
+            let reader = scope.spawn(move || -> Result<()> {
+                for asset in &self.assets {
+                    progress.check()?;
+                    asset_name(asset)?;
+                    let mut file = fs::File::open(project_folder.join("assets").join(asset))
+                        .with_context(|| format!("Opening project asset {asset}"))?;
+                    let mut first = Some(asset);
+                    loop {
+                        progress.check()?;
+                        let mut buf = free.recv()?;
+                        let n = file.read(&mut buf)?;
+                        if send.send((first.take(), buf, n)).is_err() {
+                            return Ok(());
+                        }
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                }
+                Ok(())
+            });
+            for (start, buf, n) in ready {
+                progress.check()?;
+                if let Some(asset) = start {
+                    progress.step()?;
+                    zip.start_file(format!("stream/{asset}"), file_options)?;
+                }
+                zip.write_all(&buf[..n])?;
+                let _ = recycle.send(buf);
+            }
+            reader
+                .join()
+                .map_err(|_| anyhow::anyhow!("ZIP reader panicked"))?
+        })?;
         zip.finish()?.flush()?;
         progress.check()?;
         staged.persist_noclobber(destination)?;
@@ -1095,38 +1161,9 @@ impl WeaponPackProject {
             );
             let assets = staged.path().join("assets");
             fs::create_dir(&assets)?;
-            let mut copied = BTreeMap::<String, String>::new();
-            for entry in WalkDir::new(&stream).sort_by_file_name() {
-                let entry = entry?;
-                let path = entry.path();
-                if !entry.file_type().is_file()
-                    || !path
-                        .extension()
-                        .and_then(|ext| ext.to_str())
-                        .is_some_and(|ext| {
-                            ext.eq_ignore_ascii_case("ydr") || ext.eq_ignore_ascii_case("ytd")
-                        })
-                {
-                    continue;
-                }
-                let name = entry
-                    .file_name()
-                    .to_str()
-                    .context("Expected a UTF-8 asset filename")?;
-                asset_name(name)?;
-                let destination = assets.join(name);
-                if let Some(previous) = copied.get(&name.to_ascii_lowercase()) {
-                    ensure!(
-                        previous == name && crate::same_file_contents(&destination, path)?,
-                        "Conflicting asset {name}"
-                    );
-                } else {
-                    fs::copy(path, destination)?;
-                    copied.insert(name.to_ascii_lowercase(), name.to_owned());
-                    project.assets.insert(name.to_owned());
-                }
-            }
         }
+        let assets = staged.path().join("assets");
+        let mut copied = BTreeMap::<String, (String, std::path::PathBuf)>::new();
         let mut patterns = GlobSetBuilder::new();
         for (_, pattern) in &declarations {
             patterns.add(
@@ -1144,6 +1181,29 @@ impl WeaponPackProject {
             let entry = entry?;
             if entry.file_type().is_file() {
                 let relative = entry.path().strip_prefix(resource)?;
+                if entry.path().starts_with(&stream)
+                    && entry.path().extension().is_some_and(|e| {
+                        e.eq_ignore_ascii_case("ydr") || e.eq_ignore_ascii_case("ytd")
+                    })
+                {
+                    let name = entry
+                        .file_name()
+                        .to_str()
+                        .context("Expected a UTF-8 asset filename")?;
+                    asset_name(name)?;
+                    if let Some((previous, path)) = copied.get(&name.to_ascii_lowercase()) {
+                        ensure!(
+                            previous == name && crate::same_file_contents(path, entry.path())?,
+                            "Conflicting asset {name}"
+                        );
+                    } else {
+                        copied.insert(
+                            name.to_ascii_lowercase(),
+                            (name.to_owned(), entry.path().to_owned()),
+                        );
+                        project.assets.insert(name.to_owned());
+                    }
+                }
                 patterns.matches_into(relative, &mut matches);
                 if !matches.is_empty() {
                     for &declaration in &matches {
@@ -1152,6 +1212,19 @@ impl WeaponPackProject {
                     candidates.push(relative.to_owned());
                 }
             }
+        }
+        if !copied.is_empty() {
+            use rayon::prelude::*;
+            // Keep native file copies and limit competing writes on the same disk.
+            let files = copied.into_values().collect::<Vec<_>>();
+            files
+                .par_chunks(files.len().div_ceil(4))
+                .try_for_each(|chunk| -> Result<()> {
+                    for (name, path) in chunk {
+                        fs::copy(path, assets.join(name))?;
+                    }
+                    Ok(())
+                })?;
         }
         let asset_index = assets_by_model(&project.assets);
         let mut parsed = BTreeSet::new();

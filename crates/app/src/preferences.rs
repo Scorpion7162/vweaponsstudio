@@ -52,7 +52,7 @@ impl Default for Preferences {
             projects: None,
             mcp_enabled: false,
             mcp_port: 38121,
-            autosave_seconds: 0,
+            autosave_seconds: 2,
             backup_seconds: 0,
             backup_count: 5,
             author: String::new(),

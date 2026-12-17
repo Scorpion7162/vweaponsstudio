@@ -35,13 +35,20 @@ pub struct Bone {
     pub rotation: [f32; 4],
     pub scale: [f32; 3],
 }
+pub struct BlockMap {
+    pub bc1: bool,
+    pub levels: u32,
+    pub data: Vec<u8>,
+}
 #[derive(Default)]
 pub struct Mesh {
+    pub blocks: BTreeMap<String, BlockMap>,
+    pub native_blocks: bool,
     pub vertices: Vec<[f32; 5]>,
     pub bones: Vec<Bone>,
     pub influences: Vec<[(u16, u8); 4]>,
     pub normals: Vec<[f32; 3]>,
-    pub triangles: Vec<[usize; 3]>,
+    pub triangles: Vec<[u32; 3]>,
     pub textures: BTreeMap<String, PixelsPreview>,
     pub materials: Vec<Material>,
     pub parts: Vec<Part>,
@@ -213,6 +220,7 @@ impl WeaponPackProject {
         let stem = Path::new(name).file_stem()?.to_str()?.to_ascii_lowercase();
         self.metadata
             .iter()
+            .filter(|file| file.kind == crate::MetaKind::Archetypes)
             .find_map(|file| lookup(&file.root, stem.strip_suffix("_hi").unwrap_or(&stem)))
     }
     pub fn mesh(&self, folder: &Path, name: &str) -> Result<Mesh> {
@@ -229,6 +237,30 @@ impl WeaponPackProject {
         ensure!(self.assets.contains(name), "Unknown asset");
         Ok(folder.join("assets").join(name))
     }
+}
+fn library_index(path: &Path) -> Result<std::sync::Arc<BTreeMap<String, String>>> {
+    use std::sync::{Arc, Mutex};
+    type Index = Arc<BTreeMap<String, String>>;
+    static INDEX: Mutex<Option<(std::path::PathBuf, std::time::SystemTime, u64, Index)>> =
+        Mutex::new(None);
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.len() <= 8 * 1024 * 1024,
+        "Invalid texture index"
+    );
+    let time = meta.modified()?;
+    let mut cache = INDEX.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((file, modified, len, index)) = cache.as_ref()
+        && file == path
+        && *modified == time
+        && *len == meta.len()
+    {
+        return Ok(index.clone());
+    }
+    let index: Index = Arc::new(serde_json::from_reader(std::io::BufReader::new(file))?);
+    *cache = Some((path.to_owned(), time, meta.len(), index.clone()));
+    Ok(index)
 }
 impl Mesh {
     pub fn load(path: &Path, requested: usize, texture_budget: usize) -> Result<Self> {
@@ -277,6 +309,22 @@ impl Mesh {
     ) -> Result<Self> {
         Self::load_for_viewport(path, requested, texture_budget, dictionary, library, 4096)
     }
+    pub fn switch_lod(&mut self, path: &Path, lod: usize) -> Result<()> {
+        let resource = Resource::load(path)?;
+        let (data, system) = resource.buffers();
+        let mut mesh = Self::parse(Buffers(data, system), lod)?;
+        ensure!(
+            mesh.materials.len() == self.materials.len(),
+            "Material layout changed"
+        );
+        // The shader group belongs to the drawable, shared by all of its LODs.
+        mesh.materials = std::mem::take(&mut self.materials);
+        mesh.textures = std::mem::take(&mut self.textures);
+        mesh.blocks = std::mem::take(&mut self.blocks);
+        mesh.native_blocks = self.native_blocks;
+        *self = mesh;
+        Ok(())
+    }
     pub fn load_for_viewport(
         path: &Path,
         requested: usize,
@@ -284,6 +332,25 @@ impl Mesh {
         dictionary: Option<&str>,
         library: Option<&Path>,
         max_side: usize,
+    ) -> Result<Self> {
+        Self::load_maps(
+            path,
+            requested,
+            texture_budget,
+            dictionary,
+            library,
+            max_side,
+            false,
+        )
+    }
+    pub fn load_maps(
+        path: &Path,
+        requested: usize,
+        texture_budget: usize,
+        dictionary: Option<&str>,
+        library: Option<&Path>,
+        max_side: usize,
+        native_blocks: bool,
     ) -> Result<Self> {
         ensure!(
             path.extension()
@@ -293,6 +360,7 @@ impl Mesh {
         let resource = Resource::load(path)?;
         let (data, system) = resource.buffers();
         let mut mesh = Mesh::parse(Buffers(data, system), requested)?;
+        mesh.native_blocks = native_blocks;
         let mut remaining = texture_budget;
         mesh.collect_maps(&resource, &mut remaining, max_side);
         drop(resource);
@@ -326,6 +394,21 @@ impl Mesh {
             files.append(&mut external);
         }
         let mut visited = std::collections::HashSet::new();
+        let load_dictionary = |mesh: &Self, path: &Path| {
+            let infer = mesh.materials.len() == 1
+                && mesh.materials[0].shader == 0
+                && mesh.materials[0].maps[0].is_empty();
+            let mut first = true;
+            Resource::read_maps(path, |key| {
+                let fallback = infer && std::mem::take(&mut first);
+                fallback
+                    || (!mesh.textures.contains_key(key)
+                        && mesh
+                            .materials
+                            .iter()
+                            .any(|m| m.maps.iter().any(|n| n == key)))
+            })
+        };
         for file in files.drain(..) {
             if mesh.materials.iter().all(|m| {
                 m.shader != 0
@@ -335,10 +418,10 @@ impl Mesh {
             }) {
                 break;
             }
-            if remaining < 4 || !visited.insert(file.clone()) || !file.is_file() {
+            if remaining < 64 || !visited.insert(file.clone()) || !file.is_file() {
                 continue;
             }
-            if let Ok(dict) = Resource::load(&file) {
+            if let Ok(dict) = load_dictionary(&mesh, &file) {
                 mesh.collect_maps(&dict, &mut remaining, max_side);
             }
         }
@@ -351,7 +434,8 @@ impl Mesh {
             .cloned()
             .map(|n| (n, Vec::new()))
             .collect::<BTreeMap<_, _>>();
-        if !wanted.is_empty()
+        if remaining >= 64
+            && !wanted.is_empty()
             && let Some(parent) = path.parent()
             && let Ok(entries) = parent.read_dir()
         {
@@ -387,7 +471,7 @@ impl Mesh {
                     if visited.len() >= 20 || !visited.insert(file.clone()) {
                         continue;
                     }
-                    if let Ok(dict) = Resource::load(file) {
+                    if let Ok(dict) = load_dictionary(&mesh, file) {
                         for (i, name) in dict.texture_names().enumerate() {
                             let key = name.to_ascii_lowercase();
                             if wanted.get(&key).is_some_and(|sources| sources.len() == 1) {
@@ -398,19 +482,13 @@ impl Mesh {
                 }
             }
         }
-        if let Some(dir) = library
+        if remaining >= 64
+            && let Some(dir) = library
             && dir.is_dir()
             && wanted.keys().any(|k| !mesh.textures.contains_key(k))
         {
             // Only use simple dictionary filenames. A missing or stale index falls back to scanning.
-            if let Ok(file) = std::fs::File::open(dir.join("textures.json"))
-                && file
-                    .metadata()
-                    .is_ok_and(|m| m.is_file() && m.len() <= 8 * 1024 * 1024)
-                && let Ok(index) = serde_json::from_reader::<_, BTreeMap<String, String>>(
-                    std::io::BufReader::new(file),
-                )
-            {
+            if let Ok(index) = library_index(&dir.join("textures.json")) {
                 for key in wanted.keys() {
                     if mesh.textures.contains_key(key) {
                         continue;
@@ -422,13 +500,17 @@ impl Mesh {
                         let path = dir.join(name);
                         if visited.insert(path.clone())
                             && !path.is_symlink()
-                            && let Ok(dict) = Resource::load(&path)
+                            && let Ok(dict) = load_dictionary(&mesh, &path)
                         {
                             mesh.collect_maps(&dict, &mut remaining, max_side);
                         }
                     }
                 }
-                if wanted.keys().all(|n| mesh.textures.contains_key(n)) {
+                if remaining < 64
+                    || wanted
+                        .keys()
+                        .all(|n| mesh.textures.contains_key(n) || !index.contains_key(n))
+                {
                     return Ok(mesh);
                 }
             }
@@ -462,10 +544,10 @@ impl Mesh {
                 })
                 .collect();
             for p in matching {
-                if let Ok(dict) = Resource::load(&p) {
+                if let Ok(dict) = load_dictionary(&mesh, &p) {
                     mesh.collect_maps(&dict, &mut remaining, max_side);
                 }
-                if wanted.keys().all(|n| mesh.textures.contains_key(n)) {
+                if remaining < 64 || wanted.keys().all(|n| mesh.textures.contains_key(n)) {
                     break;
                 }
             }
@@ -500,6 +582,14 @@ impl Mesh {
     ) {
         let limit = ((*remaining / 4) as f64).sqrt() as usize;
         if limit < 4 {
+            return;
+        }
+        if self.native_blocks
+            && let Some((img, blocks)) = dict.compressed_map(i, limit.min(max_side.clamp(4, 4096)))
+        {
+            *remaining -= img.width * img.height * 4;
+            self.blocks.insert(key.clone(), blocks);
+            self.textures.insert(key, img);
             return;
         }
         if let Ok(img) = dict.decode_map(i, limit.min(max_side.clamp(4, 4096)))
@@ -655,7 +745,7 @@ impl Mesh {
                     for (k, id) in tri.iter_mut().enumerate() {
                         let local = b.short(faces + 2 * (i + k))?;
                         ensure!(local < count, "Invalid triangle index");
-                        *id = start + local;
+                        *id = (start + local) as u32;
                     }
                     mesh.triangles.push(tri);
                 }
@@ -726,7 +816,7 @@ impl Mesh {
             }
             let texture = self.textures.get(&self.materials[part.material].maps[0]);
             for tri in &self.triangles[part.first..part.first + part.count] {
-                let [a, b, c] = tri.map(|i| points[i]);
+                let [a, b, c] = tri.map(|i| points[i as usize]);
                 let bounds = |i: usize| {
                     let low = a[i].min(b[i]).min(c[i]);
                     let high = a[i].max(b[i]).max(c[i]);

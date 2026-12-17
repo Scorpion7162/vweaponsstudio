@@ -134,19 +134,21 @@ struct SceneKey {
     library: Option<PathBuf>,
 }
 impl SceneKey {
-    fn load(&self, lod: usize) -> Result<Mesh> {
-        Mesh::load_for_viewport(
+    fn load(&self, lod: usize, native: bool) -> Result<Mesh> {
+        Mesh::load_maps(
             &self.path,
             lod,
             self.budget_mb * 1024 * 1024 / 2,
             self.dictionary.as_deref(),
             self.library.as_deref(),
             self.max_side,
+            native,
         )
     }
 }
 #[derive(Default)]
 pub struct Engine {
+    reported: bool,
     scene: Option<(SceneKey, Mesh)>,
     gpu: Option<gpu::Gpu>,
 }
@@ -154,7 +156,55 @@ enum Readback {
     Mapped(wgpu::Buffer, usize),
     Cpu(Vec<u8>),
 }
+// Transmit only the non-uniform span of each row. The editor reconstructs
+// directly into the final image, without a second resident framebuffer.
+fn read_frame(input: &mut impl Read, w: usize, h: usize) -> Result<Vec<u8>> {
+    let mut pixels = vec![0u8; w * h * 4];
+    for row in pixels.chunks_exact_mut(w * 4) {
+        let mut header = [0; 8];
+        input.read_exact(&mut header)?;
+        let [r, g, b, a, l0, l1, r0, r1] = header;
+        let left = u16::from_le_bytes([l0, l1]) as usize;
+        let right = u16::from_le_bytes([r0, r1]) as usize;
+        ensure!(left <= right && right <= w, "Invalid renderer row");
+        row[..left * 4].as_chunks_mut::<4>().0.fill([r, g, b, a]);
+        row[right * 4..].as_chunks_mut::<4>().0.fill([r, g, b, a]);
+        input.read_exact(&mut row[left * 4..right * 4])?;
+    }
+    Ok(pixels)
+}
+fn send_rows(data: &[u8], stride: usize, width: usize, out: &mut impl Write) -> Result<()> {
+    let mut writer = std::io::BufWriter::with_capacity(256 * 1024, out);
+    for row in data.chunks_exact(stride) {
+        let pixels = &row[..width * 4];
+        let bg = pixels.as_chunks::<4>().0[0];
+        let block = [bg; 32];
+        let same = |chunk: &&[u8]| *chunk == block.as_flattened();
+        let left = pixels
+            .as_chunks::<128>()
+            .0
+            .iter()
+            .take_while(|chunk| chunk.as_slice() == block.as_flattened())
+            .count()
+            * 128;
+        let right = pixels.len() - pixels[left..].rchunks_exact(128).take_while(same).count() * 128;
+        writer.write_all(&bg)?;
+        writer.write_all(&((left / 4) as u16).to_le_bytes())?;
+        writer.write_all(&((right / 4) as u16).to_le_bytes())?;
+        writer.write_all(&pixels[left..right])?;
+    }
+    writer.flush()?;
+    Ok(())
+}
 impl Readback {
+    fn send_frame(&self, width: usize, out: &mut impl Write) -> Result<()> {
+        match self {
+            Self::Cpu(bytes) => send_rows(bytes, width * 4, width, out),
+            Self::Mapped(buffer, stride) => {
+                send_rows(&buffer.slice(..).get_mapped_range(), *stride, width, out)
+            }
+        }
+    }
     fn write(&self, width: usize, out: &mut impl Write) -> Result<()> {
         match self {
             Self::Cpu(bytes) => out.write_all(bytes)?,
@@ -183,7 +233,7 @@ impl Drop for Readback {
 }
 impl Engine {
     pub fn render(&mut self, path: PathBuf, o: &Options) -> Result<Frame> {
-        let (info, readback) = self.prepare(path, o)?;
+        let (info, readback) = self.prepare(path, o, false)?;
         let [width, height] = info.size.map(|v| v as usize);
         let mut pixels = Vec::with_capacity(width * height * 4);
         readback.write(width, &mut pixels)?;
@@ -197,7 +247,7 @@ impl Engine {
             },
         ))
     }
-    fn prepare(&mut self, path: PathBuf, o: &Options) -> Result<(Report, Readback)> {
+    fn prepare(&mut self, path: PathBuf, o: &Options, compact: bool) -> Result<(Report, Readback)> {
         let [w, h] = o.size;
         ensure!(
             (16..=3840).contains(&w)
@@ -241,48 +291,65 @@ impl Engine {
             dictionary: o.dictionary.clone(),
             library: o.library.clone(),
         };
-        if self.scene.as_ref().is_none_or(|(old, m)| {
-            old != &key || m.available.iter().min_by_key(|i| i.abs_diff(lod)) != Some(&m.lod)
-        }) {
+        if let Some((old, m)) = &mut self.scene
+            && old == &key
+        {
+            if m.available.iter().min_by_key(|i| i.abs_diff(lod)) != Some(&m.lod) {
+                m.switch_lod(&key.path, lod)?;
+                self.reported = false;
+            }
+        } else {
+            self.reported = false;
             self.scene = None;
             if let Some(g) = &mut self.gpu {
                 g.scene = None;
             }
-            let mesh = key.load(lod)?;
+            let mesh = key.load(lod, !o.cpu)?;
             self.scene = Some((key, mesh));
         }
         let (source, mesh) = self.scene.as_mut().unwrap();
         // After upload only the map names and dimensions are needed for the next draw.
         // Decode again when switching devices, output formats or falling back to CPU.
-        let released = mesh.textures.values().any(|t| t.pixels.is_empty());
+        let released = mesh
+            .textures
+            .iter()
+            .any(|(key, t)| t.pixels.is_empty() && !mesh.blocks.contains_key(key));
         let new_gpu = self
             .gpu
             .as_ref()
             .is_none_or(|g| (g.color == wgpu::TextureFormat::Bgra8UnormSrgb) != o.bgra);
-        if released && (o.cpu || new_gpu) {
-            *mesh = source.load(lod)?;
+        if released && (o.cpu || new_gpu) || (o.cpu && !mesh.blocks.is_empty()) {
+            *mesh = source.load(lod, !o.cpu)?;
         }
 
-        let mut info = Report {
-            bone_tags: mesh.bones.iter().map(|b| b.tag).collect(),
-            vertices: mesh.vertices.len(),
-            triangles: mesh.triangles.len(),
-            materials: mesh.materials.clone(),
-            parts: mesh.parts.clone(),
-            available: mesh.available.clone(),
-            lod: mesh.lod,
-            size: o.size,
-            ..Default::default()
+        let mut info = if compact && self.reported {
+            Report {
+                size: o.size,
+                ..Default::default()
+            }
+        } else {
+            let mut info = Report {
+                bone_tags: mesh.bones.iter().map(|b| b.tag).collect(),
+                vertices: mesh.vertices.len(),
+                triangles: mesh.triangles.len(),
+                materials: mesh.materials.clone(),
+                parts: mesh.parts.clone(),
+                available: mesh.available.clone(),
+                lod: mesh.lod,
+                size: o.size,
+                ..Default::default()
+            };
+            info.missing = mesh
+                .materials
+                .iter()
+                .flat_map(|m| &m.maps)
+                .filter(|s| !s.is_empty() && !mesh.textures.contains_key(*s))
+                .cloned()
+                .collect();
+            info.missing.sort();
+            info.missing.dedup();
+            info
         };
-        info.missing = mesh
-            .materials
-            .iter()
-            .flat_map(|m| &m.maps)
-            .filter(|s| !s.is_empty() && !mesh.textures.contains_key(*s))
-            .cloned()
-            .collect();
-        info.missing.sort();
-        info.missing.dedup();
         if !o.cpu {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_> {
                 if self
@@ -292,11 +359,16 @@ impl Engine {
                 {
                     self.gpu = Some(gpu::Gpu::new(o.bgra)?);
                 }
-                self.gpu.as_mut().unwrap().draw(mesh, o, &mut info)
+                let gpu = self.gpu.as_mut().unwrap();
+                if !mesh.blocks.is_empty() && !gpu.supports_bc() {
+                    *mesh = source.load(lod, false)?;
+                }
+                gpu.draw(mesh, o, &mut info)
             }));
             match result {
                 Ok(Ok(readback)) => {
                     if !released || new_gpu {
+                        mesh.blocks.clear();
                         for image in mesh.textures.values_mut() {
                             image.pixels = Vec::new();
                         }
@@ -305,8 +377,8 @@ impl Engine {
                 }
                 other => {
                     self.gpu = None;
-                    if released && !new_gpu {
-                        *mesh = source.load(lod)?;
+                    if released && !new_gpu || !mesh.blocks.is_empty() {
+                        *mesh = source.load(lod, false)?;
                     }
                     info.device = format!(
                         "CPU fallback • {}",
@@ -346,12 +418,15 @@ pub fn serve() -> Result<()> {
             return Ok(());
         }
         let (path, o): Request = serde_json::from_str(&line)?;
-        let result = engine.prepare(path, &o);
+        let result = engine.prepare(path, &o, true);
+        if result.is_ok() {
+            engine.reported = true;
+        }
         let header: std::result::Result<&Report, String> =
             result.as_ref().map(|f| &f.0).map_err(|e| format!("{e:#}"));
         writeln!(out, "{}", serde_json::to_string(&header)?)?;
         if let Ok((info, readback)) = result {
-            readback.write(info.size[0] as usize, &mut out)?;
+            readback.send_frame(info.size[0] as usize, &mut out)?;
         }
         out.flush()?;
     }
@@ -387,6 +462,7 @@ impl Worker {
         let (send, requests) = mpsc::channel::<Request>();
         let (results, recv) = mpsc::channel();
         std::thread::Builder::new().spawn(move || -> Result<()> {
+            let mut last = None::<Report>;
             for req in requests {
                 writeln!(input, "{}", serde_json::to_string(&req)?)?;
                 input.flush()?;
@@ -395,14 +471,28 @@ impl Worker {
                 let header: Response = serde_json::from_str(&line)?;
                 let result = match header {
                     Err(msg) => Err(anyhow::anyhow!(msg)),
-                    Ok(info) => {
+                    Ok(mut info) => {
+                        if info.parts.is_empty() {
+                            let cached = last.as_ref().context("Missing scene report")?;
+                            info.parts.clone_from(&cached.parts);
+                            info.materials.clone_from(&cached.materials);
+                            info.bone_tags.clone_from(&cached.bone_tags);
+                            info.missing.clone_from(&cached.missing);
+                            info.available.clone_from(&cached.available);
+                            info.vertices = cached.vertices;
+                            info.triangles = cached.triangles;
+                            info.lod = cached.lod;
+                        } else {
+                            last = Some(info.clone());
+                        }
                         let [w, h] = info.size;
                         ensure!(
                             info.size == req.1.size || info.size == [384, 384],
                             "Invalid frame size"
                         );
-                        let mut pixels = vec![0; w as usize * h as usize * 4];
-                        output.read_exact(&mut pixels)?;
+                        let len = w as usize * h as usize * 4;
+                        ensure!(len <= 3840 * 2160 * 4, "Oversized renderer frame");
+                        let pixels = read_frame(&mut output, w as usize, h as usize)?;
                         Ok((
                             info,
                             PixelsPreview {
@@ -512,4 +602,24 @@ fn animation_uses_half_frame_samples() {
         sample_pose(&frames, std::time::Duration::from_secs(1)),
         frames[0]
     );
+}
+
+#[test]
+fn frame_transport_preserves_padding_and_edges() -> Result<()> {
+    for width in [16, 32, 63, 64, 317, 2560] {
+        let stride = width * 4 + 16;
+        let mut data = vec![12; stride * 3];
+        data[stride + width * 4 - 1] = 255;
+        data[stride * 2 + width * 2] = 0;
+        let mut wire = Vec::new();
+        send_rows(&data, stride, width, &mut wire)?;
+        let decoded = read_frame(&mut wire.as_slice(), width, 3)?;
+        for (a, b) in decoded
+            .chunks_exact(width * 4)
+            .zip(data.chunks_exact(stride))
+        {
+            assert_eq!(a, &b[..width * 4]);
+        }
+    }
+    Ok(())
 }

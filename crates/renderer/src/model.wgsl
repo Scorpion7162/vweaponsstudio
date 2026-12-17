@@ -1,6 +1,7 @@
 struct Globals {
     view: mat4x4f, light: mat4x4f,
     eye: vec4f, sun: vec4f, tint: vec4f, modes: vec4f, environment: array<vec4f,9>,
+    bounds: vec4f, bones: array<vec4f,3072>,
 }
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var depth: texture_depth_2d;
@@ -27,12 +28,36 @@ struct Out {
     @location(2) uv: vec2f,
     @location(3) light_pos: vec4f,
 }
-@vertex fn vs(@location(0) pos:vec3f,@location(1) normal:vec3f,@location(2) uv:vec2f)->Out{
-    return Out(g.view*vec4f(pos,1),pos,normal,uv,g.light*vec4f(pos,1));
+struct Vertex {
+    @location(0) pos:vec3f, @location(1) normal:vec3f, @location(2) uv:vec2f,
+    @location(3) joints:vec4u, @location(4) weights:vec4u,
 }
-@vertex fn shadow(@location(0) pos:vec3f,@location(2) uv:vec2f)->Out{
-    let lp=g.light*vec4f(pos,1);
-    return Out(lp,pos,vec3f(0),uv,lp);
+fn transform(v:Vertex)->Out {
+    var p=v.pos;
+    var n=v.normal;
+    let weights=vec4f(v.weights);
+    let total=dot(weights,vec4f(1));
+    if g.bounds.w>0 && total>0 {
+        let source=vec4f(p*g.bounds.w+g.bounds.xyz,1);
+        var x=vec4f(0);
+        var y=vec4f(0);
+        var z=vec4f(0);
+        for(var i=0u;i<4u;i++){
+            let b=3u*v.joints[i];
+            x+=g.bones[b]*weights[i];
+            y+=g.bones[b+1u]*weights[i];
+            z+=g.bones[b+2u]*weights[i];
+        }
+        p=(vec3f(dot(x,source),dot(y,source),dot(z,source))/total-g.bounds.xyz)/g.bounds.w;
+        n=unit(vec3f(dot(x.xyz,n),dot(y.xyz,n),dot(z.xyz,n)));
+    }
+    return Out(g.view*vec4f(p,1),p,n,v.uv,g.light*vec4f(p,1));
+}
+@vertex fn vs(v:Vertex)->Out { return transform(v); }
+@vertex fn shadow(v:Vertex)->Out {
+    var result=transform(v);
+    result.clip=result.light_pos;
+    return result;
 }
 @fragment fn cut(i:Out){
     if textureSample(albedo,linear,i.uv).a < 0.5 && mat.flags.x != 0.0 {discard;}

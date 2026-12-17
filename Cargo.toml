@@ -12,3 +12,11 @@ gpui = { git = "https://github.com/zed-industries/zed", rev = "8e04d034a0633e2f5
 # GPUI pins stacksafe 0.1.4. Remove the bridge when GPUI uses stacksafe >=1.0.2.
 [patch.crates-io]
 stacksafe-macro = { path = "compat/stacksafe-macro" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.dev.package."*"]
+opt-level = 2

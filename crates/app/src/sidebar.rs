@@ -242,13 +242,25 @@ impl Editor {
         }
         if self.advanced || !query.is_empty() {
             items.push(SidebarRow::Header("RESOURCE FILES"));
+            let search = (!query.is_empty())
+                .then(|| {
+                    regex::bytes::RegexBuilder::new(&regex::escape(query))
+                        .unicode(false)
+                        .case_insensitive(true)
+                        .build()
+                        .ok()
+                })
+                .flatten();
             items.extend(
                 files
                     .iter()
                     .filter(|(k, v)| {
                         query.is_empty()
                             || contains_ascii_ignore_case(k, query)
-                            || contains_ascii_ignore_case(v, query)
+                            || search.as_ref().map_or_else(
+                                || contains_ascii_ignore_case(v, query),
+                                |pattern| pattern.is_match(v.as_bytes()),
+                            )
                     })
                     .map(|(k, _)| SidebarRow::File(k.clone())),
             );
@@ -464,7 +476,11 @@ impl Editor {
         let models = project
             .assets
             .iter()
-            .filter(|name| name.to_ascii_lowercase().ends_with(".ydr"))
+            .filter(|name| {
+                std::path::Path::new(name)
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("ydr"))
+            })
             .count();
         let textures = project.assets.len() - models;
         if !project.assets.is_empty() {

@@ -1,6 +1,6 @@
 use super::*;
 impl Editor {
-    pub(in crate::workbench) fn settings_page(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub(in crate::workbench) fn settings_page(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
         let prefs = &self.preferences;
         let query = self.tools.settings.trim().to_lowercase();
         let sections = [
@@ -90,26 +90,39 @@ impl Editor {
                     this.report(result, cx);
                 })),
             );
+        let detected = self.detected_paths.get_or_insert_with(|| {
+            let result = std::sync::Arc::new(std::sync::OnceLock::new());
+            let output = result.clone();
+            let prefs = prefs.clone();
+            let task = cx.background_spawn(async move {
+                let _ = output.set([
+                    if cfg!(windows) {
+                        prefs.codewalker_path()
+                    } else {
+                        None
+                    },
+                    prefs.fxserver.filter(|p| p.is_dir()),
+                    prefs.projects.filter(|p| p.is_dir()),
+                ]);
+            });
+            cx.spawn(async move |this, cx| {
+                task.await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+            result
+        });
+        let [codewalker, fxserver, projects] = detected.get().cloned().unwrap_or_default();
         let paths = card()
             .flex()
             .flex_col()
             .gap_3()
             .child(heading("EXTERNAL TOOLS & PATHS"))
             .when(cfg!(windows), |section| {
-                section.child(self.path_row("CodeWalker", prefs.codewalker_path(), 0, cx))
+                section.child(self.path_row("CodeWalker", codewalker, 0, cx))
             })
-            .child(self.path_row(
-                "FXServer resources",
-                prefs.fxserver.clone().filter(|path| path.is_dir()),
-                1,
-                cx,
-            ))
-            .child(self.path_row(
-                "Default projects folder",
-                prefs.projects.clone().filter(|path| path.is_dir()),
-                2,
-                cx,
-            ));
+            .child(self.path_row("FXServer resources", fxserver, 1, cx))
+            .child(self.path_row("Default projects folder", projects, 2, cx));
         let automation = card()
             .flex()
             .flex_col()

@@ -8,15 +8,41 @@ use windows::Win32::{
         COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
     },
     UI::WindowsAndMessaging::{
-        DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage, WM_QUIT,
+        DispatchMessageW, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+        TranslateMessage, WM_APP,
     },
 };
 
+struct Sender {
+    requests: mpsc::Sender<Request>,
+    thread: u32,
+}
+impl Sender {
+    fn wake(&self) -> bool {
+        // SAFETY: the worker has created its message queue. No pointers cross threads.
+        unsafe {
+            PostThreadMessageW(self.thread, WM_APP, Default::default(), Default::default()).is_ok()
+        }
+    }
+}
+impl Drop for Sender {
+    fn drop(&mut self) {
+        // SAFETY: send a private shutdown message only to this apartment.
+        unsafe {
+            let _ = PostThreadMessageW(
+                self.thread,
+                WM_APP + 1,
+                Default::default(),
+                Default::default(),
+            );
+        }
+    }
+}
 type Request = (Job, mpsc::Sender<Result<JobResult>>);
 
 #[derive(Default)]
 pub(super) struct DialogWorker {
-    sender: Arc<Mutex<Option<mpsc::Sender<Request>>>>,
+    sender: Arc<Mutex<Option<Sender>>>,
 }
 
 impl DialogWorker {
@@ -30,14 +56,19 @@ impl DialogWorker {
                 .map_err(|_| anyhow::anyhow!("Dialog worker unavailable"))?;
             if slot.is_none() {
                 let (send, receive) = mpsc::channel();
+                let (ready, id) = mpsc::channel();
                 std::thread::Builder::new()
                     .name("native-dialog".into())
-                    .spawn(move || run(receive))?;
-                *slot = Some(send);
+                    .spawn(move || run(receive, ready))?;
+                *slot = Some(Sender {
+                    requests: send,
+                    thread: id.recv()??,
+                });
             }
             let (reply, result) = mpsc::channel();
             if let Some(send) = slot.as_ref()
-                && send.send((Box::new(task), reply)).is_ok()
+                && send.requests.send((Box::new(task), reply)).is_ok()
+                && send.wake()
                 && let Ok(outcome) = result.recv()
             {
                 return outcome;
@@ -50,7 +81,7 @@ impl DialogWorker {
     }
 }
 
-fn run(requests: mpsc::Receiver<Request>) {
+fn run(requests: mpsc::Receiver<Request>, ready: mpsc::Sender<Result<u32>>) {
     struct Apartment;
     impl Drop for Apartment {
         fn drop(&mut self) {
@@ -61,32 +92,41 @@ fn run(requests: mpsc::Receiver<Request>) {
     // SAFETY: the worker is a fresh thread. The guard balances both S_OK and S_FALSE.
     let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
     if let Err(error) = init.ok() {
-        if let Ok((_, reply)) = requests.recv() {
-            let _ = reply.send(Err(error.into()));
-        }
+        let _ = ready.send(Err(error.into()));
         return;
     }
     let _apartment = Apartment;
+    let mut msg = MSG::default();
+    // SAFETY: initialize this thread's queue before publishing its ID.
+    unsafe {
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+        if ready
+            .send(Ok(windows::Win32::System::Threading::GetCurrentThreadId()))
+            .is_err()
+        {
+            return;
+        }
+    }
     loop {
         // The shell pumps messages during Show. Service its hidden windows between
         // pickers as well, including when no user interaction is pending.
-        let mut msg = MSG::default();
         // SAFETY: read and dispatch only this thread's messages from initialized storage.
-        unsafe {
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                if msg.message == WM_QUIT {
-                    return;
-                }
+        if unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 <= 0 {
+            return;
+        }
+        if msg.hwnd.0.is_null() && msg.message == WM_APP + 1 {
+            return;
+        }
+        if msg.hwnd.0.is_null() && msg.message == WM_APP {
+            if let Ok((task, reply)) = requests.try_recv() {
+                let _ = reply.send(task());
+            }
+        } else {
+            // SAFETY: GetMessageW initialized the message on this thread.
+            unsafe {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-        }
-        match requests.recv_timeout(std::time::Duration::from_millis(100)) {
-            Ok((task, reply)) => {
-                let _ = reply.send(task());
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
     }
 }

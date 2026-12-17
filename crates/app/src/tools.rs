@@ -77,9 +77,8 @@ impl Editor {
     pub(super) fn persist_layout(&mut self, cx: &mut Context<Self>) {
         self.preferences.pane_widths = self.panes.preferred;
         self.preferences.pane_hidden = self.panes.hidden;
-        if let Err(e) = self.preferences.save() {
-            self.report(Err(e), cx);
-        }
+        self.preferences_dirty = true;
+        self.flush_preferences(cx);
     }
     pub(super) fn tools_view(&self, cx: &mut Context<Self>) -> Option<Div> {
         let row = div()

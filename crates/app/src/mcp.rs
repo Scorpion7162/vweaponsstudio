@@ -74,18 +74,45 @@ fn call(params: &Value) -> Result<String> {
     let folder = arguments["folder"]
         .as_str()
         .context("Specify a saved project folder")?;
-    let project = WeaponPackProject::load(Path::new(folder))?;
+    // Keep only the last successful build on this worker. Refresh asset warnings on every inspection.
+    type Build = (
+        std::path::PathBuf,
+        crate::project_tools::Stamp,
+        WeaponPackProject,
+        std::collections::BTreeMap<String, String>,
+    );
+    thread_local! {static LAST:std::cell::RefCell<Option<std::rc::Rc<Build>>>=const{std::cell::RefCell::new(None)};}
+    let path = Path::new(folder).canonicalize()?;
+    let stamp = crate::project_tools::stamp(&path);
+    let cached = LAST
+        .with(|last| last.borrow().clone())
+        .filter(|b| stamp.is_some() && b.0 == path && b.1 == stamp);
+    let mut failure = None;
+    let build = if let Some(build) = cached {
+        build
+    } else {
+        let project = WeaponPackProject::load(&path)?;
+        let files = project.compile().unwrap_or_else(|e| {
+            failure = Some(format!("{e:#}"));
+            Default::default()
+        });
+        let build = std::rc::Rc::new((path, stamp, project, files));
+        if failure.is_none() {
+            LAST.with(|last| last.replace(Some(build.clone())));
+        }
+        build
+    };
+    let (_, _, project, files) = build.as_ref();
     match params["name"].as_str() {
         Some("inspect_project") => {
-            let files = project.compile();
             let result = json!({
                 "name":project.name,
                 "weapons":project.weapons.iter().map(|entry| entry.info.field("Name")).collect::<Vec<_>>(),
                 "components":project.components.iter().map(|entry| entry.info.field("Name")).collect::<Vec<_>>(),
                 "assets":project.assets,
                 "warnings":project.validation_warnings(Path::new(folder)),
-                "files":files.as_ref().ok().map(|entries| entries.keys().collect::<Vec<_>>()),
-                "buildError":files.err().map(|error| format!("{error:#}")),
+                "files":failure.is_none().then(||files.keys().collect::<Vec<_>>()),
+                "buildError":failure,
             });
             Ok(serde_json::to_string_pretty(&result)?)
         }
@@ -93,9 +120,12 @@ fn call(params: &Value) -> Result<String> {
             let file = arguments["file"]
                 .as_str()
                 .context("Specify a generated file")?;
-            project
-                .compile()?
-                .remove(file)
+            if let Some(error) = failure {
+                anyhow::bail!(error);
+            }
+            files
+                .get(file)
+                .cloned()
                 .context("Generated file does not exist")
         }
         _ => anyhow::bail!("Unknown tool"),
