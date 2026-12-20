@@ -1,6 +1,7 @@
 param([switch]$WithBaseline,[string]$Compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")
 $ErrorActionPreference = "Stop"
-$root = Join-Path $env:TEMP ("vws-smoke-"+[guid]::NewGuid())
+$tempDir = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP }
+$root = Join-Path $tempDir ("vws-smoke-"+[guid]::NewGuid())
 $id = Split-Path -Leaf $root
 $classes = "HKCU:\Software\$id"
 $install = Join-Path $root "Studio test"
@@ -31,9 +32,17 @@ try {
             if ($value -ne ('"{0}" "%1"' -f $binary)) { throw "Invalid project command $value" }
         }
         if ((Get-Item "$classes\.vws\OpenWithProgids").GetValueNames() -notcontains 'VWeaponsStudio.Project') { throw "Missing project association" }
+        # Windows can expand an 8.3 TEMP path when resolving a shortcut.
+        $shell = New-Object -ComObject WScript.Shell
+        $files = New-Object -ComObject Scripting.FileSystemObject
         foreach ($dir in 'test-menu','test-desktop') {
-            $link = (New-Object -ComObject WScript.Shell).CreateShortcut("$install\$dir\vWeapons Studio.lnk")
-            if ($link.TargetPath -ne $binary) { throw "Invalid shortcut in $dir" }
+            $shortcut = Join-Path $install "$dir\vWeapons Studio.lnk"
+            if (!(Test-Path -LiteralPath $shortcut -PathType Leaf)) { throw "Missing shortcut $shortcut" }
+            $target = $shell.CreateShortcut($shortcut).TargetPath
+            if (!$target -or !(Test-Path -LiteralPath $target -PathType Leaf) -or
+                $files.GetFile($target).ShortPath -ne $files.GetFile($binary).ShortPath) {
+                throw "Invalid shortcut $shortcut. Expected '$binary', found '$target'"
+            }
         }
         if ($version -eq '0.2.2') {
             Set-Content -LiteralPath $sentinel 'keep'
@@ -46,7 +55,7 @@ try {
 }
 if ((Test-Path $classes) -or (Test-Path $binary) -or !(Test-Path $sentinel)) { throw "Uninstall failed" }
 $resolvedRoot = (Resolve-Path -LiteralPath $root).Path
-if ([IO.Path]::GetDirectoryName($resolvedRoot) -eq (Resolve-Path $env:TEMP).Path -and [IO.Path]::GetFileName($resolvedRoot) -match '^vws-smoke-[0-9a-f-]{36}$') {
+if ([IO.Path]::GetDirectoryName($resolvedRoot) -eq (Resolve-Path $tempDir).Path -and [IO.Path]::GetFileName($resolvedRoot) -match '^vws-smoke-[0-9a-f-]{36}$') {
     Remove-Item -LiteralPath $resolvedRoot -Recurse -Force
 }
 Write-Output "Install, shortcuts, associations, startup, upgrade, uninstall and data retention passed"
