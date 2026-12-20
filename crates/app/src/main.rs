@@ -2,7 +2,9 @@
 use anyhow::{Context as _, Result, ensure};
 use gpui::*;
 use std::path::PathBuf;
-use vweapons_core::{BuildOptions, ExportGuide, MetaFile, Node, WeaponPackProject, WeaponTemplate};
+use vweapons_core::{
+    BuildOptions, ComponentKind, ExportGuide, MetaFile, Node, WeaponPackProject, WeaponTemplate,
+};
 
 mod diagnostics;
 mod environment;
@@ -106,6 +108,7 @@ struct TextureState {
 struct DialogState {
     settings_open: bool,
     attachment_picker: Option<(usize, usize)>,
+    component_picker: Option<ComponentKind>,
     organise_menu: Option<workbench::OrganiseMenu>,
     entry_menu: Option<Point<Pixels>>,
     menu: Option<Menu>,
@@ -136,6 +139,7 @@ struct Editor {
     preferences_dirty: bool,
     preferences_writing: bool,
     error_notice: Option<String>,
+    error_timer: Option<Task<()>>,
     navigation: workbench::input::Navigation,
     input: Option<workbench::input::Session>,
     mcp_server: Option<mcp::LocalServer>,
@@ -255,6 +259,7 @@ impl Editor {
         self.dialogs.drawer = None;
         self.weapon_draft = None;
         self.dialogs.attachment_picker = None;
+        self.dialogs.component_picker = None;
         self.textures.texture_asset = None;
         self.textures.texture_entries.clear();
         self.last_backup = None;
@@ -365,6 +370,88 @@ impl Editor {
                     updated.autosave(&folder, retain)?;
                     let message = "Metadata added".into();
                     Ok(JobResult::Updated(updated, message, retain > 0))
+                }));
+                Ok(())
+            },
+        )
+    }
+
+    fn link_component(&mut self, kind: ComponentKind, asset: &str) -> Result<()> {
+        ensure!(
+            !self.transferring && self.job.is_none(),
+            "Wait for the current project operation"
+        );
+        self.commit_input()?;
+        ensure!(!self.selection.components, "Select a weapon");
+        let index = self.selection.selected;
+        let (_, project) = self.project.as_mut().context("Open a project first")?;
+        let component_index = project.components.len();
+        let name = project.link_component(index, kind, asset)?;
+        self.dialogs.component_picker = None;
+        self.dirty_entries.insert((false, index));
+        if project.components.len() > component_index {
+            self.dirty_entries.insert((true, component_index));
+        }
+        self.preview = None;
+        self.render_cache.clear();
+        self.refresh_diagnostics();
+        self.save_pending = true;
+        self.status = format!("Linked {name}");
+        Ok(())
+    }
+
+    fn set_default_magazine(&mut self, point: usize, component: usize) -> Result<()> {
+        ensure!(
+            !self.transferring && self.job.is_none(),
+            "Wait for the current project operation"
+        );
+        self.commit_input()?;
+        ensure!(!self.selection.components, "Select a weapon");
+        let index = self.selection.selected;
+        let (_, project) = self.project.as_mut().context("Open a project first")?;
+        project.set_default_magazine(index, point, component)?;
+        self.dirty_entries.insert((false, index));
+        self.preview = None;
+        self.render_cache.clear();
+        self.save_pending = true;
+        self.status = "Default magazine updated".into();
+        Ok(())
+    }
+
+    fn import_component_model(&mut self, kind: ComponentKind) -> Result<()> {
+        self.commit_input()?;
+        ensure!(!self.selection.components, "Select a weapon");
+        let index = self.selection.selected;
+        self.pick(
+            || {
+                rfd::FileDialog::new()
+                    .add_filter("Component model", &["ydr"])
+                    .pick_file()
+            },
+            move |editor, source| {
+                let expected = editor.stamp;
+                let retain = editor.backup_retention();
+                let (folder, project) = editor.project.as_ref().context("Open a project first")?;
+                let mut updated = project.clone();
+                let folder = folder.clone();
+                editor.dialogs.component_picker = None;
+                editor.status = "Importing component…".into();
+                editor.job = Some(Box::new(move || {
+                    project_tools::check(&folder, expected)?;
+                    let model = updated.add_asset(&folder, &source)?;
+                    let texture = source.with_extension("ytd");
+                    if texture.is_file() {
+                        updated.add_asset(&folder, &texture)?;
+                    }
+                    let name = updated.link_component(index, kind, &model)?;
+                    updated.compile()?;
+                    project_tools::check(&folder, expected)?;
+                    updated.autosave(&folder, retain)?;
+                    Ok(JobResult::Updated(
+                        updated,
+                        format!("Linked {name}"),
+                        retain > 0,
+                    ))
                 }));
                 Ok(())
             },
@@ -580,9 +667,15 @@ impl Editor {
         let [path] = paths.paths() else {
             anyhow::bail!("Drop one project, resource folder, or replacement file")
         };
+        let metadata = std::fs::metadata(path).with_context(|| {
+            format!(
+                "Could not access {}. If Google Drive is mounted inside a folder, use a Drive letter or a mirrored local folder.",
+                path.display()
+            )
+        })?;
         if path.join("project.json").is_file() {
             self.queue_open(path.clone());
-        } else if path.is_dir() {
+        } else if metadata.is_dir() {
             self.import_path(path.clone(), false)?;
         } else if path
             .extension()
@@ -1175,6 +1268,7 @@ impl Editor {
         self.textures.texture_asset = None;
         self.textures.texture_entries.clear();
         self.dialogs.attachment_picker = None;
+        self.dialogs.component_picker = None;
         self.textures.batch_options_open = false;
     }
 
@@ -1199,7 +1293,9 @@ impl Editor {
             self.dialogs.settings_open = false;
             return;
         }
-        if self.dialogs.attachment_picker.take().is_some() {
+        if self.dialogs.component_picker.take().is_some()
+            || self.dialogs.attachment_picker.take().is_some()
+        {
             return;
         }
         if let Some(v) = self.viewer()
@@ -1729,8 +1825,16 @@ impl Editor {
     fn set_error(&mut self, message: String) {
         diagnostics::log_error(&message);
         self.status.clone_from(&message);
+        self.error_timer = None;
         self.error_notice = Some(message);
     }
+    fn dismiss_error(&mut self) {
+        if self.error_notice.as_ref() == Some(&self.status) {
+            self.status.clear();
+        }
+        self.error_notice = None;
+    }
+
     fn report(&mut self, result: Result<()>, cx: &mut Context<Self>) {
         if let Err(error) = result {
             self.set_error(format!("{error:#}"));
@@ -1895,6 +1999,7 @@ fn launch(startup: Option<PathBuf>) -> Result<()> {
                         preferences_writing: false,
                         input: None,
                         error_notice: None,
+                        error_timer: None,
                         navigation: Default::default(),
                         selection: SelectionState {
                             selected: 0,
@@ -1908,6 +2013,7 @@ fn launch(startup: Option<PathBuf>) -> Result<()> {
                         dialogs: DialogState {
                             settings_open: false,
                             attachment_picker: None,
+                            component_picker: None,
                             organise_menu: None,
                             entry_menu: None,
                             menu: None,

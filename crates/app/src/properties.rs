@@ -96,7 +96,7 @@ impl Editor {
             };
             let featured_stat = matches!(
                 tag,
-                "Damage" | "TimeBetweenShots" | "WeaponRange" | "ReloadTimeMP" | "ReloadTimeSP"
+                "Damage" | "TimeBetweenShots" | "WeaponRange" | "AnimReloadRate"
             );
             if visible
                 && (section == Section::All
@@ -165,7 +165,7 @@ impl Editor {
                 .gap_1()
                 .items_center()
                 .when(vector, |row| row.w_full().flex_wrap())
-                .when(!vector, |row| row.flex_shrink_0());
+                .when(!vector, |row| row.flex_shrink_0().max_w(relative(0.65)));
             for (path, attr, label, value) in values {
                 let axis = label.rsplit_once(" · ").and_then(|(_, key)| match key {
                     "x" => Some("X"),
@@ -418,8 +418,8 @@ impl Editor {
                     .child(
                         div()
                             .id(("property-label", index))
-                            .flex_1()
-                            .min_w_0()
+                            .when(vector, |label| label.w_full())
+                            .when(!vector, |label| label.flex_1().min_w_0().truncate())
                             .py_1()
                             .text_size(px(14.))
                             .child(field_label(field))
@@ -428,7 +428,8 @@ impl Editor {
  "Name"=>"Unique game identifier. Other resources use it to reference this entry.",
  "HumanNameHash"=>"Localization key used to look up the display name.",
  "Model"=>"Model basename without the .ydr extension.",
- "Audio"=>"Audio preset used in game. None leaves it unset.",
+ "Audio"=>"Item audio preset. Leave it unset for stock bat and crowbar audio. Use Effect Group for melee impact effects.",
+ "EffectGroup"=>"Impact effects profile. Melee presets use the melee metal group by default.",
  _=>"Click the value to edit. Tab moves between fields. Escape cancels.",
  };
  let tag=format!("{help}  <{field}>");

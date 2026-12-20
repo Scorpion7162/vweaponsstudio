@@ -123,6 +123,7 @@ impl Editor {
         self.preview = None;
 
         self.dialogs.attachment_picker = None;
+        self.dialogs.component_picker = None;
         self.textures.texture_asset = None;
         self.visual = None;
         self.dialogs.drawer = None;

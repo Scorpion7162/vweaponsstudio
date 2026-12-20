@@ -1,0 +1,152 @@
+<!-- Component defaults from the GTA V Legacy metadata archive, revision b9343b793b3bdf75aa4f42b38b178b704b3b0124. -->
+<ComponentPresets>
+  <Item type="CWeaponComponentClipInfo" key="Magazine">
+    <LocName>WCT_CLIP1</LocName>
+    <LocDesc>WCD_CR_CLIP1</LocDesc>
+    <AttachBone>AAPClip</AttachBone>
+    <AccuracyModifier type="NULL" />
+    <DamageModifier type="NULL" />
+    <bShownOnWheel value="false" />
+    <CreateObject value="true" />
+    <HudDamage value="0" />
+    <HudSpeed value="0" />
+    <HudCapacity value="0" />
+    <HudAccuracy value="0" />
+    <HudRange value="0" />
+    <ClipSize value="30" />
+    <ReloadData ref="RELOAD_DEFAULT" />
+  </Item>
+  <Item type="CWeaponComponentScopeInfo" key="Scope">
+    <LocName>WCT_SCOPE_MED</LocName>
+    <LocDesc>WCD_SCOPE_MED</LocDesc>
+    <AttachBone>AAPScop</AttachBone>
+    <AccuracyModifier type="NULL" />
+    <DamageModifier type="NULL" />
+    <bShownOnWheel value="true" />
+    <CreateObject value="true" />
+    <HudDamage value="0" />
+    <HudSpeed value="0" />
+    <HudCapacity value="0" />
+    <HudAccuracy value="5" />
+    <HudRange value="0" />
+    <CameraHash />
+    <RecoilShakeAmplitude value="0.280000" />
+    <ExtraZoomFactorForAccurateMode value="1.200000" />
+    <Reticule value="0" />
+    <ReticuleHash />
+  </Item>
+  <Item type="CWeaponComponentSuppressorInfo" key="Suppressor">
+    <LocName>WCT_SUPP</LocName>
+    <LocDesc>WCD_AR_SUPP</LocDesc>
+    <AttachBone>AAPSupp</AttachBone>
+    <AccuracyModifier type="NULL" />
+    <DamageModifier type="CWeaponDamageModifier">
+      <DamageModifier value="1.000000" />
+    </DamageModifier>
+    <bShownOnWheel value="true" />
+    <CreateObject value="true" />
+    <HudDamage value="-5" />
+    <HudSpeed value="0" />
+    <HudCapacity value="0" />
+    <HudAccuracy value="0" />
+    <HudRange value="-5" />
+    <MuzzleBone>Gun_SuMuzzle</MuzzleBone>
+    <FlashFx>muz_pistol_silencer</FlashFx>
+  </Item>
+  <Item type="CWeaponComponentSuppressorInfo" key="MuzzleBrake">
+    <LocName>WCT_MUZZ</LocName>
+    <LocDesc>WCD_MUZZ</LocDesc>
+    <AttachBone>AAPSupp</AttachBone>
+    <AccuracyModifier type="NULL" />
+    <DamageModifier type="NULL" />
+    <bShownOnWheel value="true" />
+    <CreateObject value="true" />
+    <HudDamage value="0" />
+    <HudSpeed value="0" />
+    <HudCapacity value="0" />
+    <HudAccuracy value="5" />
+    <HudRange value="0" />
+    <MuzzleBone>Gun_SuMuzzle</MuzzleBone>
+    <FlashFX />
+    <ShouldSilence value="false" />
+    <RecoilShakeAmplitudeModifier value="0.650000" />
+  </Item>
+  <Item type="CWeaponComponentInfo" key="Grip">
+    <LocName>WCT_GRIP</LocName>
+    <LocDesc>WCD_GRIP</LocDesc>
+    <AttachBone>AAPGrip</AttachBone>
+    <AccuracyModifier type="CWeaponAccuracyModifier">
+      <AccuracyModifier value="1.100000" />
+    </AccuracyModifier>
+    <DamageModifier type="NULL" />
+    <bShownOnWheel value="true" />
+    <CreateObject value="true" />
+    <HudDamage value="0" />
+    <HudSpeed value="0" />
+    <HudCapacity value="0" />
+    <HudAccuracy value="5" />
+    <HudRange value="0" />
+  </Item>
+  <Item type="CWeaponComponentFlashLightInfo" key="Flashlight">
+    <LocName>WCT_FLASH</LocName>
+    <LocDesc>WCD_FLASH</LocDesc>
+    <AttachBone>AAPFlsh</AttachBone>
+    <AccuracyModifier type="NULL" />
+    <DamageModifier type="NULL" />
+    <bShownOnWheel value="true" />
+    <CreateObject value="true" />
+    <HudDamage value="0" />
+    <HudSpeed value="0" />
+    <HudCapacity value="0" />
+    <HudAccuracy value="0" />
+    <HudRange value="0" />
+    <MainLightIntensity value="6.000000" />
+    <MainLightColor value="0x00FFFFFF" />
+    <MainLightRange value="20.000000" />
+    <MainLightFalloffExponent value="32.000000" />
+    <MainLightInnerAngle value="0.000000" />
+    <MainLightOuterAngle value="20.000000" />
+    <MainLightCoronaIntensity value="3.000000" />
+    <MainLightCoronaSize value="0.200000" />
+    <MainLightVolumeIntensity value="0.120000" />
+    <MainLightVolumeSize value="0.030000" />
+    <MainLightVolumeExponent value="0.010000" />
+    <MainLightVolumeOuterColor value="0x00FFFFFF" />
+    <MainLightShadowFadeDistance value="15.000000" />
+    <MainLightSpecularFadeDistance value="15.000000" />
+    <SecondaryLightIntensity value="4.000000" />
+    <SecondaryLightColor value="0x00FFFFFF" />
+    <SecondaryLightRange value="6.000000" />
+    <SecondaryLightFalloffExponent value="64.000000" />
+    <SecondaryLightInnerAngle value="0.000000" />
+    <SecondaryLightOuterAngle value="60.000000" />
+    <SecondaryLightVolumeIntensity value="0.300000" />
+    <SecondaryLightVolumeSize value="0.400000" />
+    <SecondaryLightVolumeExponent value="24.000000" />
+    <SecondaryLightVolumeOuterColor value="0x00FFFFFF" />
+    <SecondaryLightFadeDistance value="10.000000" />
+    <fTargetDistalongAimCamera value="8.000000" />
+    <FlashLightBone>Gun_FLMuzzle</FlashLightBone>
+    <FlashLightBoneBulbOn>Bulb_On</FlashLightBoneBulbOn>
+    <FlashLightBoneBulbOff>Bulb_Off</FlashLightBoneBulbOff>
+  </Item>
+  <Item type="CWeaponComponentInfo" key="Barrel">
+    <LocName>WCT_BARR2</LocName>
+    <LocDesc>WCD_BARR2</LocDesc>
+    <AttachBone>AAPBarrel</AttachBone>
+    <AccuracyModifier type="NULL" />
+    <DamageModifier type="NULL" />
+    <FallOffModifier type="CWeaponFallOffModifier">
+      <RangeModifier value="1.250000" />
+      <DamageModifier value="1.333333" />
+    </FallOffModifier>
+    <bShownOnWheel value="true" />
+    <CreateObject value="true" />
+    <ApplyWeaponTint value="true" />
+    <HudDamage value="0" />
+    <HudSpeed value="0" />
+    <HudCapacity value="0" />
+    <HudAccuracy value="0" />
+    <HudRange value="5" />
+  </Item>
+</ComponentPresets>

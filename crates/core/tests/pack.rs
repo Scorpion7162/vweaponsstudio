@@ -404,6 +404,14 @@ fn ball_preset_builds_as_an_add_on_throwable() -> anyhow::Result<()> {
             ..BuildOptions::default()
         },
     )?;
+    assert_eq!(
+        fs::read_to_string(destination.join("cl_weaponnames.lua"))?,
+        "AddTextEntry('WEAPON_CUSTOM_BALL', 'Lump of Coal')\n"
+    );
+    assert!(
+        fs::read_to_string(destination.join("fxmanifest.lua"))?
+            .contains("client_script 'cl_weaponnames.lua'")
+    );
     let entries = fs::read_to_string(destination.join("ox-weapons.lua"))?;
     assert_eq!(details.inventory_entries.as_deref(), Some(entries.as_str()));
     assert!(
@@ -446,19 +454,36 @@ fn named_presets_keep_their_starting_values() -> anyhow::Result<()> {
     let bat = &project.weapons[1].info;
     assert_eq!(pistol.field("Audio"), "AUDIO_ITEM_PISTOL50");
     for (field, expected) in [
-        ("Damage", "51"),
-        ("ClipSize", "9"),
-        ("TimeBetweenShots", "0.520000"),
-        ("AccuracySpread", "1"),
+        ("Damage", 51.),
+        ("ClipSize", 9.),
+        ("TimeBetweenShots", 0.52),
+        ("AccuracySpread", 1.),
     ] {
-        assert_eq!(pistol.child(field).unwrap().attributes[0].1, expected);
+        assert_eq!(
+            pistol.child(field).unwrap().attributes[0]
+                .1
+                .parse::<f64>()?,
+            expected
+        );
     }
     assert_eq!(bat.field("FireType"), "MELEE");
-    assert_eq!(bat.child("Damage").unwrap().attributes[0].1, "0");
-    assert_eq!(bat.child("ForceHitPed").unwrap().attributes[0].1, "150");
     assert_eq!(
-        bat.child("NetworkPlayerDamageModifier").unwrap().attributes[0].1,
-        "1"
+        bat.child("Damage").unwrap().attributes[0]
+            .1
+            .parse::<f64>()?,
+        0.
+    );
+    assert_eq!(
+        bat.child("ForceHitPed").unwrap().attributes[0]
+            .1
+            .parse::<f64>()?,
+        150.
+    );
+    assert_eq!(
+        bat.child("NetworkPlayerDamageModifier").unwrap().attributes[0]
+            .1
+            .parse::<f64>()?,
+        1.
     );
     project.weapons[0]
         .info
@@ -590,5 +615,238 @@ fn repeat_import_save_export_and_reopen() -> anyhow::Result<()> {
         let reimport = WeaponPackProject::import(&dest, &root.join(format!("roundtrip_{i}")))?;
         assert_eq!(reimport.weapons[0].info, reopened.weapons[0].info);
     }
+    Ok(())
+}
+
+#[test]
+fn legacy_presets_build_in_their_listed_classes() -> anyhow::Result<()> {
+    use vweapons_core::{Archetype, BaseWeapon};
+
+    let mut project = WeaponPackProject::new("legacy-presets");
+    let mut seen = std::collections::HashSet::new();
+    for class in Archetype::ALL {
+        for &base in BaseWeapon::for_class(class) {
+            assert!(
+                seen.insert(base.label()),
+                "Duplicate preset: {}",
+                base.label()
+            );
+            let id = format!("WEAPON_PRESET_{}", seen.len());
+            project.add_base_weapon(&id, class, Some(base), "custom_model", vec![])?;
+            let entry = project.weapons.last().unwrap();
+            assert_eq!(entry.base_weapon, Some(base));
+            assert_eq!(entry.info.field("Name"), id);
+            assert_eq!(entry.info.field("Model"), "custom_model");
+            assert_eq!(entry.info.field("Slot"), format!("SLOT_{id}"));
+            assert!(base.stats().into_iter().all(f64::is_finite));
+        }
+    }
+    assert_eq!(seen.len(), 115);
+    let files = project.compile()?;
+    let animations = &files["meta/weaponanimations/weaponanimations.meta"];
+    assert!(animations.contains("WEAPON_PRESET_"));
+    Ok(())
+}
+
+#[test]
+fn linked_magazines_export_clip_metadata_and_weapon_references() -> anyhow::Result<()> {
+    use vweapons_core::{Archetype, ComponentKind};
+
+    let mut project = WeaponPackProject::new("magazines");
+    project.add_preset_weapon("WEAPON_AK74U", Archetype::Rifle, "w_ar_ak74u_smg", vec![])?;
+    project.assets.extend(
+        [
+            "w_ar_ak74u_smg_mag1.ydr",
+            "w_ar_ak74u_smg_mag1.ytd",
+            "w_ar_ak74u_smg_mag2.ydr",
+        ]
+        .map(str::to_owned),
+    );
+    assert!(
+        !project
+            .compile()?
+            .contains_key("meta/weaponcomponents/weaponcomponents.meta")
+    );
+
+    let first = project.link_component(0, ComponentKind::Magazine, "w_ar_ak74u_smg_mag1.ydr")?;
+    let second = project.link_component(0, ComponentKind::Magazine, "w_ar_ak74u_smg_mag2.ydr")?;
+    assert_ne!(first, second);
+    assert_eq!(
+        project.link_component(0, ComponentKind::Magazine, "w_ar_ak74u_smg_mag1.ydr")?,
+        first
+    );
+    assert_eq!(project.components.len(), 2);
+    assert!(
+        project.components[0]
+            .assets
+            .iter()
+            .any(|name| name.ends_with("mag1.ytd"))
+    );
+    assert!(
+        project
+            .link_component(0, ComponentKind::Magazine, "w_ar_ak74u_smg_mag1.ytd")
+            .is_err()
+    );
+
+    let reference = &project.weapons[0]
+        .info
+        .child("AttachPoints")
+        .unwrap()
+        .children[0];
+    assert_eq!(reference.field("AttachBone"), "WAPClip");
+    let clips = &reference.child("Components").unwrap().children;
+    assert_eq!(clips[0].field("Name"), first);
+    assert_eq!(
+        clips[0].child("Default").unwrap().attr("value"),
+        Some("true")
+    );
+    assert_eq!(clips[1].field("Name"), second);
+    assert_eq!(
+        clips[1].child("Default").unwrap().attr("value"),
+        Some("false")
+    );
+
+    let folder = tempdir()?;
+    project.save(folder.path())?;
+    let saved = WeaponPackProject::load(folder.path())?;
+    let files = saved.compile()?;
+    let components = &files["meta/weaponcomponents/weaponcomponents.meta"];
+    assert!(components.contains("CWeaponComponentClipInfo"));
+    assert!(components.contains("<AttachBone>AAPClip</AttachBone>"));
+    assert!(components.contains(&first) && components.contains(&second));
+    assert!(files["meta/weapons/weapons.meta"].contains(&first));
+    assert!(files["fxmanifest.lua"].contains("data_file 'WEAPONCOMPONENTSINFO_FILE'"));
+    Ok(())
+}
+
+#[test]
+fn component_picker_presets_export_matching_weapon_bones() -> anyhow::Result<()> {
+    use vweapons_core::{Archetype, ComponentKind};
+
+    let mut project = WeaponPackProject::new("components");
+    project.add_preset_weapon("WEAPON_DEMO", Archetype::Rifle, "demo", vec![])?;
+    for (index, kind) in ComponentKind::ALL.into_iter().enumerate() {
+        let model = format!("component_{index}.ydr");
+        project.assets.insert(model.clone());
+        let name = project.link_component(0, kind, &model)?;
+        let component = &project.components[index].info;
+        assert_eq!(component.field("Name"), name);
+        let points = project.weapons[0].info.child("AttachPoints").unwrap();
+        let point = points
+            .children
+            .iter()
+            .find(|point| point.field("AttachBone") == kind.weapon_bone())
+            .unwrap();
+        let references = &point.child("Components").unwrap().children;
+        let reference = references
+            .iter()
+            .find(|reference| reference.field("Name") == name)
+            .unwrap();
+        assert_eq!(
+            reference.child("Default").unwrap().attr("value"),
+            Some(if kind == ComponentKind::Magazine {
+                "true"
+            } else {
+                "false"
+            })
+        );
+    }
+    let files = project.compile()?;
+    let components = &files["meta/weaponcomponents/weaponcomponents.meta"];
+    for schema in [
+        "CWeaponComponentClipInfo",
+        "CWeaponComponentScopeInfo",
+        "CWeaponComponentSuppressorInfo",
+        "CWeaponComponentFlashLightInfo",
+    ] {
+        assert!(components.contains(schema));
+    }
+    assert_eq!(project.components.len(), ComponentKind::ALL.len());
+    Ok(())
+}
+
+#[test]
+fn changing_default_magazine_clears_other_clip_points() -> anyhow::Result<()> {
+    use vweapons_core::{Archetype, ComponentKind, Node};
+
+    let mut project = WeaponPackProject::new("default-magazine");
+    project.add_preset_weapon("WEAPON_PDW7", Archetype::Smg, "w_sb_pdw7", vec![])?;
+    project.assets.insert("w_sb_pdw7_mag1.ydr".into());
+    project.link_component(0, ComponentKind::Magazine, "w_sb_pdw7_mag1.ydr")?;
+    let points = project.weapons[0]
+        .info
+        .children
+        .iter_mut()
+        .find(|node| node.tag == "AttachPoints")
+        .unwrap();
+    points.children.push(Node::parse(
+        r#"<Item><AttachBone>WAPClip</AttachBone><Components>
+        <Item><Name>COMPONENT_PDW7_CLIP_02</Name></Item>
+    </Components></Item>"#,
+    )?);
+    points.children.push(Node::parse(
+        r#"<Item><AttachBone>WAPScop</AttachBone><Components>
+        <Item><Name>COMPONENT_SCOPE</Name><Default value="true"/></Item>
+    </Components></Item>"#,
+    )?);
+
+    assert!(project.set_default_magazine(0, 2, 0).is_err());
+    project.set_default_magazine(0, 1, 0)?;
+    let files = project.compile()?;
+    let root = Node::parse(&files["meta/weapons/weapons.meta"])?;
+    let weapon = &root.child("Infos").unwrap().children[0]
+        .child("Infos")
+        .unwrap()
+        .children[0];
+    let points = &weapon.child("AttachPoints").unwrap().children;
+    let default_flags: Vec<_> = points
+        .iter()
+        .map(|point| {
+            point.child("Components").unwrap().children[0]
+                .child("Default")
+                .unwrap()
+                .attr("value")
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(default_flags, ["false", "true", "true"]);
+    Ok(())
+}
+
+#[test]
+fn reopening_old_presets_restores_reference_metadata_without_replacing_edits() -> anyhow::Result<()>
+{
+    use vweapons_core::{Archetype, BaseWeapon, MetaKind};
+
+    let folder = tempdir()?;
+    let mut project = WeaponPackProject::new("old-preset");
+    let id = "WEAPON_CUSTOM_COMPACT";
+    project.add_base_weapon(
+        id,
+        Archetype::Rifle,
+        Some(BaseWeapon::CompactRifle),
+        "compact_custom",
+        vec![],
+    )?;
+    let info = &mut project.weapons[0].info;
+    info.children.retain(|field| field.tag != "Fx");
+    let damage = info
+        .children
+        .iter_mut()
+        .find(|field| field.tag == "Damage")
+        .unwrap();
+    damage.attributes[0].1 = "42".into();
+    project
+        .metadata
+        .retain(|file| !matches!(file.kind, MetaKind::Animations | MetaKind::Archetypes));
+    project.save(folder.path())?;
+
+    let restored = WeaponPackProject::load(folder.path())?;
+    let info = &restored.weapons[0].info;
+    assert!(info.child("Fx").is_some());
+    assert_eq!(info.child("Damage").unwrap().attr("value"), Some("42"));
+    let exported = restored.compile()?;
+    assert!(exported["meta/weaponanimations/weaponanimations.meta"].contains(id));
+    assert!(exported["meta/weaponarchetypes/weaponarchetypes.meta"].contains("compact_custom"));
     Ok(())
 }

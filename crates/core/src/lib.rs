@@ -11,7 +11,9 @@ pub use textures::{ResizeSession, TextureCompression, TextureInfo, TextureResize
 
 use anyhow::{Context, Result, ensure};
 pub use builder::{Archetype, BaseWeapon};
-pub use resource::{BuildOptions, ExportGuide, InventoryItem, MetaFile, MetaKind, hash_name};
+pub use resource::{
+    BuildOptions, ComponentKind, ExportGuide, InventoryItem, MetaFile, MetaKind, hash_name,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -145,7 +147,7 @@ impl WeaponPackProject {
         Self::load_manifest(&folder.join("project.json"))
     }
     pub fn load_manifest(path: &Path) -> Result<Self> {
-        let project: Self = serde_json::from_slice(&read_document(path)?)?;
+        let mut project: Self = serde_json::from_slice(&read_document(path)?)?;
         ensure!(
             project.version == 1,
             "Unsupported project version {}",
@@ -154,6 +156,7 @@ impl WeaponPackProject {
         for asset in &project.assets {
             asset_name(asset)?;
         }
+        project.complete_reference_metadata();
         Ok(project)
     }
 

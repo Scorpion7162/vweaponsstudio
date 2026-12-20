@@ -1,5 +1,5 @@
 use crate::{MetaFile, MetaKind, Node, WeaponEntry, WeaponPackProject, hash_name};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
@@ -12,10 +12,11 @@ pub enum Archetype {
     Heavy,
     Melee,
     Throwable,
+    Utility,
 }
 
 impl Archetype {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Pistol,
         Self::Smg,
         Self::Rifle,
@@ -24,6 +25,7 @@ impl Archetype {
         Self::Heavy,
         Self::Melee,
         Self::Throwable,
+        Self::Utility,
     ];
 
     pub fn label(self) -> &'static str {
@@ -36,6 +38,7 @@ impl Archetype {
             Self::Heavy => "Heavy",
             Self::Melee => "Melee",
             Self::Throwable => "Throwable",
+            Self::Utility => "Utility",
         }
     }
 
@@ -49,6 +52,7 @@ impl Archetype {
             Self::Heavy => [40., 550., 300., 4.5],
             Self::Melee => [25., 75., 2., 0.],
             Self::Throwable => BaseWeapon::Ball.stats(),
+            Self::Utility => [0.; 4],
         }
     }
 }
@@ -69,6 +73,7 @@ pub enum BaseWeapon {
     AssaultRifle,
     CarbineRifle,
     AdvancedRifle,
+    CompactRifle,
     SpecialCarbine,
     PumpShotgun,
     AssaultShotgun,
@@ -81,6 +86,94 @@ pub enum BaseWeapon {
     Bat,
     Crowbar,
     Ball,
+    LegacyAcidpackage,
+    LegacyAssaultrifleMk2,
+    LegacyAutoshotgun,
+    LegacyBattleaxe,
+    LegacyBattlerifle,
+    LegacyBottle,
+    LegacyBullpuprifle,
+    LegacyBullpuprifleMk2,
+    LegacyBullpupshotgun,
+    LegacyBzgas,
+    LegacyCandycane,
+    LegacyCarbinerifleMk2,
+    LegacyCeramicpistol,
+    LegacyCombatmgMk2,
+    LegacyCombatpdw,
+    LegacyCombatshotgun,
+    LegacyCompactlauncher,
+    LegacyDagger,
+    LegacyDbshotgun,
+    LegacyDigiscanner,
+    LegacyDoubleaction,
+    LegacyEmplauncher,
+    LegacyFertilizercan,
+    LegacyFireextinguisher,
+    LegacyFirework,
+    LegacyFlare,
+    LegacyFlaregun,
+    LegacyFlashlight,
+    LegacyGadgetpistol,
+    LegacyGolfclub,
+    LegacyGrenade,
+    LegacyGrenadelauncher,
+    LegacyGrenadelauncherSmoke,
+    LegacyGusenberg,
+    LegacyHackingdevice,
+    LegacyHammer,
+    LegacyHatchet,
+    LegacyHazardcan,
+    LegacyHeavyrifle,
+    LegacyHeavyshotgun,
+    LegacyHeavysniperMk2,
+    LegacyHominglauncher,
+    LegacyKnife,
+    LegacyKnuckle,
+    LegacyMachete,
+    LegacyMachinepistol,
+    LegacyMarksmanpistol,
+    LegacyMarksmanrifleMk2,
+    LegacyMetaldetector,
+    LegacyMilitaryrifle,
+    LegacyMinigun,
+    LegacyMolotov,
+    LegacyMusket,
+    LegacyNavyrevolver,
+    LegacyNewspaper,
+    LegacyNightstick,
+    LegacyPetrolcan,
+    LegacyPipebomb,
+    LegacyPistolMk2,
+    LegacyPistolxm3,
+    LegacyPoolcue,
+    LegacyPrecisionrifle,
+    LegacyProxmine,
+    LegacyPumpshotgunMk2,
+    LegacyRailgun,
+    LegacyRailgunxm3,
+    LegacyRaycarbine,
+    LegacyRayminigun,
+    LegacyRaypistol,
+    LegacyRevolverMk2,
+    LegacyRpg,
+    LegacySmgMk2,
+    LegacySmokegrenade,
+    LegacySnowball,
+    LegacySnowlauncher,
+    LegacySnspistolMk2,
+    LegacySpecialcarbineMk2,
+    LegacyStickybomb,
+    LegacyStoneHatchet,
+    LegacyStungun,
+    LegacyStungunMp,
+    LegacyStunrod,
+    LegacySwitchblade,
+    LegacyTacticalrifle,
+    LegacyTecpistol,
+    LegacyTranquilizer,
+    LegacyVintagepistol,
+    LegacyWrench,
 }
 
 impl BaseWeapon {
@@ -94,23 +187,131 @@ impl BaseWeapon {
                 Self::AppPistol,
                 Self::SnsPistol,
                 Self::Revolver,
+                Self::LegacyCeramicpistol,
+                Self::LegacyDoubleaction,
+                Self::LegacyFlaregun,
+                Self::LegacyGadgetpistol,
+                Self::LegacyMarksmanpistol,
+                Self::LegacyNavyrevolver,
+                Self::LegacyPistolMk2,
+                Self::LegacyPistolxm3,
+                Self::LegacyRaypistol,
+                Self::LegacyRevolverMk2,
+                Self::LegacySnspistolMk2,
+                Self::LegacyStungun,
+                Self::LegacyStungunMp,
+                Self::LegacyTranquilizer,
+                Self::LegacyVintagepistol,
             ],
-            Archetype::Smg => &[Self::Smg, Self::MicroSmg, Self::AssaultSmg, Self::MiniSmg],
+            Archetype::Smg => &[
+                Self::Smg,
+                Self::MicroSmg,
+                Self::AssaultSmg,
+                Self::MiniSmg,
+                Self::LegacyCombatpdw,
+                Self::LegacyMachinepistol,
+                Self::LegacySmgMk2,
+                Self::LegacyTecpistol,
+            ],
             Archetype::Rifle => &[
                 Self::AssaultRifle,
                 Self::CarbineRifle,
                 Self::AdvancedRifle,
+                Self::CompactRifle,
                 Self::SpecialCarbine,
+                Self::LegacyAssaultrifleMk2,
+                Self::LegacyBattlerifle,
+                Self::LegacyBullpuprifle,
+                Self::LegacyBullpuprifleMk2,
+                Self::LegacyCarbinerifleMk2,
+                Self::LegacyHeavyrifle,
+                Self::LegacyMilitaryrifle,
+                Self::LegacySpecialcarbineMk2,
+                Self::LegacyTacticalrifle,
             ],
             Archetype::Shotgun => &[
                 Self::PumpShotgun,
                 Self::AssaultShotgun,
                 Self::SawedOffShotgun,
+                Self::LegacyAutoshotgun,
+                Self::LegacyBullpupshotgun,
+                Self::LegacyCombatshotgun,
+                Self::LegacyDbshotgun,
+                Self::LegacyHeavyshotgun,
+                Self::LegacyMusket,
+                Self::LegacyPumpshotgunMk2,
             ],
-            Archetype::Sniper => &[Self::SniperRifle, Self::HeavySniper, Self::MarksmanRifle],
-            Archetype::Heavy => &[Self::CombatMg, Self::Mg],
-            Archetype::Melee => &[Self::Bat, Self::Crowbar],
-            Archetype::Throwable => &[Self::Ball],
+            Archetype::Sniper => &[
+                Self::SniperRifle,
+                Self::HeavySniper,
+                Self::MarksmanRifle,
+                Self::LegacyHeavysniperMk2,
+                Self::LegacyMarksmanrifleMk2,
+                Self::LegacyPrecisionrifle,
+            ],
+            Archetype::Heavy => &[
+                Self::CombatMg,
+                Self::Mg,
+                Self::LegacyCombatmgMk2,
+                Self::LegacyCompactlauncher,
+                Self::LegacyEmplauncher,
+                Self::LegacyFirework,
+                Self::LegacyGrenadelauncher,
+                Self::LegacyGrenadelauncherSmoke,
+                Self::LegacyGusenberg,
+                Self::LegacyHominglauncher,
+                Self::LegacyMinigun,
+                Self::LegacyRailgun,
+                Self::LegacyRailgunxm3,
+                Self::LegacyRaycarbine,
+                Self::LegacyRayminigun,
+                Self::LegacyRpg,
+                Self::LegacySnowlauncher,
+            ],
+            Archetype::Melee => &[
+                Self::Bat,
+                Self::Crowbar,
+                Self::LegacyBattleaxe,
+                Self::LegacyBottle,
+                Self::LegacyCandycane,
+                Self::LegacyDagger,
+                Self::LegacyFlashlight,
+                Self::LegacyGolfclub,
+                Self::LegacyHammer,
+                Self::LegacyHatchet,
+                Self::LegacyKnife,
+                Self::LegacyKnuckle,
+                Self::LegacyMachete,
+                Self::LegacyNightstick,
+                Self::LegacyPoolcue,
+                Self::LegacyStoneHatchet,
+                Self::LegacyStunrod,
+                Self::LegacySwitchblade,
+                Self::LegacyWrench,
+            ],
+            Archetype::Throwable => &[
+                Self::Ball,
+                Self::LegacyAcidpackage,
+                Self::LegacyBzgas,
+                Self::LegacyFlare,
+                Self::LegacyGrenade,
+                Self::LegacyMolotov,
+                Self::LegacyNewspaper,
+                Self::LegacyPipebomb,
+                Self::LegacyProxmine,
+                Self::LegacySmokegrenade,
+                Self::LegacySnowball,
+                Self::LegacyStickybomb,
+            ],
+            Archetype::Utility => &[
+                Self::LegacyDigiscanner,
+                Self::LegacyFertilizercan,
+                Self::LegacyFireextinguisher,
+                Self::LegacyHackingdevice,
+                Self::LegacyHazardcan,
+                Self::LegacyMetaldetector,
+                Self::LegacyPetrolcan,
+            ],
         }
     }
 
@@ -130,6 +331,7 @@ impl BaseWeapon {
             Self::AssaultRifle => "Assault Rifle",
             Self::CarbineRifle => "Carbine Rifle",
             Self::AdvancedRifle => "Advanced Rifle",
+            Self::CompactRifle => "Compact Rifle",
             Self::SpecialCarbine => "Special Carbine",
             Self::PumpShotgun => "Pump Shotgun",
             Self::AssaultShotgun => "Assault Shotgun",
@@ -142,149 +344,137 @@ impl BaseWeapon {
             Self::Bat => "Baseball Bat",
             Self::Crowbar => "Crowbar",
             Self::Ball => "Ball",
+            Self::LegacyAcidpackage => "Acid Package",
+            Self::LegacyAssaultrifleMk2 => "Assault Rifle Mk II",
+            Self::LegacyAutoshotgun => "Sweeper Shotgun",
+            Self::LegacyBattleaxe => "Battleaxe",
+            Self::LegacyBattlerifle => "Battle Rifle",
+            Self::LegacyBottle => "Bottle",
+            Self::LegacyBullpuprifle => "Bullpup Rifle",
+            Self::LegacyBullpuprifleMk2 => "Bullpup Rifle Mk II",
+            Self::LegacyBullpupshotgun => "Bullpup Shotgun",
+            Self::LegacyBzgas => "BZ Gas",
+            Self::LegacyCandycane => "Candy Cane",
+            Self::LegacyCarbinerifleMk2 => "Carbine Rifle Mk II",
+            Self::LegacyCeramicpistol => "Ceramic Pistol",
+            Self::LegacyCombatmgMk2 => "Combat MG Mk II",
+            Self::LegacyCombatpdw => "Combat PDW",
+            Self::LegacyCombatshotgun => "Combat Shotgun",
+            Self::LegacyCompactlauncher => "Compact Grenade Launcher",
+            Self::LegacyDagger => "Dagger",
+            Self::LegacyDbshotgun => "Double Barrel Shotgun",
+            Self::LegacyDigiscanner => "Digiscanner",
+            Self::LegacyDoubleaction => "Double-Action Revolver",
+            Self::LegacyEmplauncher => "Compact EMP Launcher",
+            Self::LegacyFertilizercan => "Fertilizer Can",
+            Self::LegacyFireextinguisher => "Fire Extinguisher",
+            Self::LegacyFirework => "Firework Launcher",
+            Self::LegacyFlare => "Flare",
+            Self::LegacyFlaregun => "Flare Gun",
+            Self::LegacyFlashlight => "Flashlight",
+            Self::LegacyGadgetpistol => "Perico Pistol",
+            Self::LegacyGolfclub => "Golf Club",
+            Self::LegacyGrenade => "Grenade",
+            Self::LegacyGrenadelauncher => "Grenade Launcher",
+            Self::LegacyGrenadelauncherSmoke => "Smoke Grenade Launcher",
+            Self::LegacyGusenberg => "Gusenberg Sweeper",
+            Self::LegacyHackingdevice => "Hacking Device",
+            Self::LegacyHammer => "Hammer",
+            Self::LegacyHatchet => "Hatchet",
+            Self::LegacyHazardcan => "Hazardous Jerry Can",
+            Self::LegacyHeavyrifle => "Heavy Rifle",
+            Self::LegacyHeavyshotgun => "Heavy Shotgun",
+            Self::LegacyHeavysniperMk2 => "Heavy Sniper Mk II",
+            Self::LegacyHominglauncher => "Homing Launcher",
+            Self::LegacyKnife => "Knife",
+            Self::LegacyKnuckle => "Knuckle Dusters",
+            Self::LegacyMachete => "Machete",
+            Self::LegacyMachinepistol => "Machine Pistol",
+            Self::LegacyMarksmanpistol => "Marksman Pistol",
+            Self::LegacyMarksmanrifleMk2 => "Marksman Rifle Mk II",
+            Self::LegacyMetaldetector => "Metal Detector",
+            Self::LegacyMilitaryrifle => "Military Rifle",
+            Self::LegacyMinigun => "Minigun",
+            Self::LegacyMolotov => "Molotov",
+            Self::LegacyMusket => "Musket",
+            Self::LegacyNavyrevolver => "Navy Revolver",
+            Self::LegacyNewspaper => "Newspaper",
+            Self::LegacyNightstick => "Nightstick",
+            Self::LegacyPetrolcan => "Jerry Can",
+            Self::LegacyPipebomb => "Pipe Bomb",
+            Self::LegacyPistolMk2 => "Pistol Mk II",
+            Self::LegacyPistolxm3 => "WM 29 Pistol",
+            Self::LegacyPoolcue => "Pool Cue",
+            Self::LegacyPrecisionrifle => "Precision Rifle",
+            Self::LegacyProxmine => "Proximity Mine",
+            Self::LegacyPumpshotgunMk2 => "Pump Shotgun Mk II",
+            Self::LegacyRailgun => "Railgun",
+            Self::LegacyRailgunxm3 => "Railgun (Online)",
+            Self::LegacyRaycarbine => "Unholy Hellbringer",
+            Self::LegacyRayminigun => "Widowmaker",
+            Self::LegacyRaypistol => "Up-n-Atomizer",
+            Self::LegacyRevolverMk2 => "Heavy Revolver Mk II",
+            Self::LegacyRpg => "RPG",
+            Self::LegacySmgMk2 => "SMG Mk II",
+            Self::LegacySmokegrenade => "Tear Gas",
+            Self::LegacySnowball => "Snowball",
+            Self::LegacySnowlauncher => "Snowball Launcher",
+            Self::LegacySnspistolMk2 => "SNS Pistol Mk II",
+            Self::LegacySpecialcarbineMk2 => "Special Carbine Mk II",
+            Self::LegacyStickybomb => "Sticky Bomb",
+            Self::LegacyStoneHatchet => "Stone Hatchet",
+            Self::LegacyStungun => "Stun Gun",
+            Self::LegacyStungunMp => "Stun Gun (Online)",
+            Self::LegacyStunrod => "The Shocker",
+            Self::LegacySwitchblade => "Switchblade",
+            Self::LegacyTacticalrifle => "Service Carbine",
+            Self::LegacyTecpistol => "Tactical SMG",
+            Self::LegacyTranquilizer => "Tranquilizer",
+            Self::LegacyVintagepistol => "Vintage Pistol",
+            Self::LegacyWrench => "Wrench",
         }
     }
 
-    fn defaults(self) -> (f64, f64, f64, u16, &'static str, &'static str) {
-        match self {
-            Self::Pistol => (26.0, 0.37, 120.0, 12, "AUDIO_ITEM_PISTOL", "AMMO_PISTOL"),
-            Self::CombatPistol => (
-                27.0,
-                0.37,
-                120.0,
-                12,
-                "AUDIO_ITEM_COMBATPISTOL",
-                "AMMO_PISTOL",
-            ),
-            Self::Pistol50 => (51.0, 0.52, 120.0, 9, "AUDIO_ITEM_PISTOL50", "AMMO_PISTOL"),
-            Self::HeavyPistol => (
-                40.0,
-                0.42,
-                120.0,
-                18,
-                "AUDIO_ITEM_HEAVYPISTOL",
-                "AMMO_PISTOL",
-            ),
-            Self::AppPistol => (28.0, 0.1, 120.0, 18, "AUDIO_ITEM_APPISTOL", "AMMO_PISTOL"),
-            Self::SnsPistol => (28.0, 0.37, 120.0, 6, "AUDIO_ITEM_SNSPISTOL", "AMMO_PISTOL"),
-            Self::Revolver => (160.0, 1.833, 120.0, 6, "AUDIO_ITEM_REVOLVER", "AMMO_PISTOL"),
-            Self::Smg => (22.0, 0.118, 120.0, 30, "AUDIO_ITEM_SMG", "AMMO_SMG"),
-            Self::MicroSmg => (21.0, 0.1, 120.0, 16, "AUDIO_ITEM_MICROSMG", "AMMO_SMG"),
-            Self::AssaultSmg => (23.0, 0.13, 120.0, 30, "AUDIO_ITEM_ASSAULTSMG", "AMMO_SMG"),
-            Self::MiniSmg => (22.0, 0.118, 120.0, 20, "AUDIO_ITEM_MINISMG", "AMMO_SMG"),
-            Self::AssaultRifle => (
-                30.0,
-                0.158,
-                120.0,
-                30,
-                "AUDIO_ITEM_ASSAULTRIFLE",
-                "AMMO_RIFLE",
-            ),
-            Self::CarbineRifle => (
-                32.0,
-                0.135,
-                120.0,
-                30,
-                "AUDIO_ITEM_CARBINERIFLE",
-                "AMMO_RIFLE",
-            ),
-            Self::AdvancedRifle => (
-                34.0,
-                0.12,
-                120.0,
-                30,
-                "AUDIO_ITEM_ADVANCEDRIFLE",
-                "AMMO_RIFLE",
-            ),
-            Self::SpecialCarbine => (
-                32.0,
-                0.135,
-                120.0,
-                30,
-                "AUDIO_ITEM_CARBINE_SPECIAL",
-                "AMMO_RIFLE",
-            ),
-            Self::PumpShotgun => (29.0, 0.8, 40.0, 8, "AUDIO_ITEM_PUMPSHOTGUN", "AMMO_SHOTGUN"),
-            Self::AssaultShotgun => (
-                32.0,
-                0.3,
-                40.0,
-                8,
-                "AUDIO_ITEM_ASSAULTSHOTGUN",
-                "AMMO_SHOTGUN",
-            ),
-            Self::SawedOffShotgun => (
-                40.0,
-                1.0,
-                40.0,
-                8,
-                "AUDIO_ITEM_SAWNOFFSHOTGUN",
-                "AMMO_SHOTGUN",
-            ),
-            Self::SniperRifle => (
-                101.0,
-                1.567,
-                1500.0,
-                10,
-                "AUDIO_ITEM_SNIPERRIFLE",
-                "AMMO_SNIPER",
-            ),
-            Self::HeavySniper => (
-                216.0,
-                1.2,
-                1500.0,
-                6,
-                "AUDIO_ITEM_HEAVYSNIPER",
-                "AMMO_SNIPER",
-            ),
-            Self::MarksmanRifle => (65.0, 0.3, 1000.0, 8, "AUDIO_ITEM_DMRSNIPER", "AMMO_SNIPER"),
-            Self::CombatMg => (32.0, 0.108, 120.0, 100, "AUDIO_ITEM_COMBATMG", "AMMO_MG"),
-            Self::Mg => (30.0, 0.137, 120.0, 54, "AUDIO_ITEM_MG", "AMMO_MG"),
-            Self::Bat => (0.0, 0.0, 1.6, 0, "", "NULL"),
-            Self::Crowbar => (0.0, 0.0, 1.6, 0, "", "NULL"),
-            Self::Ball => (0.0, 0.0, 40.0, 1, "", "AMMO_BALL"),
-        }
+    fn legacy_profile(self) -> Option<&'static Node> {
+        static CATALOG: std::sync::OnceLock<
+            std::collections::HashMap<&'static str, &'static Node>,
+        > = std::sync::OnceLock::new();
+        static DOCUMENT: std::sync::OnceLock<Node> = std::sync::OnceLock::new();
+        let catalog = CATALOG.get_or_init(|| {
+            DOCUMENT
+                .get_or_init(|| {
+                    Node::parse(include_str!("legacy_presets.xml"))
+                        .expect("Bundled Legacy preset metadata is valid XML")
+                })
+                .children
+                .iter()
+                .filter_map(|profile| Some((profile.attr("key")?, profile)))
+                .collect()
+        });
+        catalog.get(format!("{self:?}").as_str()).copied()
     }
 
-    // Reload (MP/SP), spread, recoil, recovery, shake, headshot, and ped impact.
-    fn tuning(self) -> [f64; 8] {
-        match self {
-            Self::Pistol => [-1.0, -1.0, 1.5, 1.0, 1.0, 1.0, 20.0, 125.0],
-            Self::CombatPistol => [-1.0, -1.0, 1.5, 1.0, 1.0, 1.0, 20.0, 125.0],
-            Self::Pistol50 => [-1.0, -1.0, 1.0, 1.0, 1.0, 1.5, 18.0, 175.0],
-            Self::HeavyPistol => [-1.0, -1.0, 1.4, 1.0, 1.0, 1.0, 20.0, 155.0],
-            Self::AppPistol => [-1.0, -1.0, 3.0, 1.0, 1.0, 0.5, 18.0, 100.0],
-            Self::SnsPistol => [-1.0, -1.0, 1.75, 1.0, 1.0, 1.0, 20.0, 125.0],
-            Self::Revolver => [-1.0, -1.0, 0.2, 1.0, 1.0, 1.5, 18.0, 175.0],
-            Self::Smg => [-1.0, -1.0, 3.5, 0.5, 1.0, 0.333, 18.0, 100.0],
-            Self::MicroSmg => [-1.0, -1.0, 4.0, 0.5, 1.0, 0.333, 18.0, 120.0],
-            Self::AssaultSmg => [-1.0, -1.0, 3.0, 0.5, 1.0, 0.333, 18.0, 120.0],
-            Self::MiniSmg => [-1.0, -1.0, 3.5, 0.5, 1.0, 0.333, 18.0, 100.0],
-            Self::AssaultRifle => [-1.0, -1.0, 3.5, 0.5, 1.0, 0.333, 18.0, 140.0],
-            Self::CarbineRifle => [-1.0, -1.0, 3.0, 0.5, 1.0, 0.333, 18.0, 140.0],
-            Self::AdvancedRifle => [-1.0, -1.0, 2.5, 0.5, 1.0, 0.333, 18.0, 100.0],
-            Self::SpecialCarbine => [-1.0, -1.0, 3.0, 0.5, 1.0, 0.333, 18.0, 140.0],
-            Self::PumpShotgun => [-1.0, -1.0, 2.5, 1.0, 1.0, 2.0, 18.0, 50.0],
-            Self::AssaultShotgun => [-1.0, -1.0, 2.5, 1.0, 1.0, 0.666, 18.0, 50.0],
-            Self::SawedOffShotgun => [-1.0, -1.0, 2.5, 1.0, 1.0, 2.25, 18.0, 50.0],
-            Self::SniperRifle => [-1.0, -1.0, 5.0, 1.0, 1.0, 0.28, 18.0, 170.0],
-            Self::HeavySniper => [-1.0, -1.0, 5.0, 1.0, 1.0, 0.28, 18.0, 230.0],
-            Self::MarksmanRifle => [-1.0, -1.0, 4.0, 1.0, 1.0, 0.28, 18.0, 170.0],
-            Self::CombatMg => [-1.0, -1.0, 5.0, 0.5, 1.0, 0.8, 18.0, 150.0],
-            Self::Mg => [-1.0, -1.0, 5.5, 0.5, 1.0, 1.0, 18.0, 150.0],
-            Self::Bat => [-1.0, -1.0, 0.0, 1.0, 1.0, 1.0, 18.0, 150.0],
-            Self::Crowbar => [-1.0, -1.0, 0.0, 1.0, 1.0, 1.0, 18.0, 115.0],
-            Self::Ball => [-1.0, -1.0, 1.0, 1.0, 1.0, 1.0, 18.0, 0.0],
-        }
+    pub(crate) fn legacy_weapon_name(self) -> Option<&'static str> {
+        Some(self.legacy_profile()?.child("Item")?.field("Name"))
     }
 
     pub fn stats(self) -> [f64; 4] {
-        let (damage, interval, range, ..) = self.defaults();
+        let info = self
+            .legacy_profile()
+            .and_then(|profile| profile.child("Item"))
+            .expect("Every base weapon has reference weapon metadata");
+        let number = |tag, fallback| {
+            info.child(tag)
+                .and_then(|field| field.attr("value"))
+                .and_then(|value| value.parse::<f64>().ok())
+                .unwrap_or(fallback)
+        };
+        let delay = number("TimeBetweenShots", 0.);
         [
-            damage,
-            if interval > 0. { 60. / interval } else { 0. },
-            range,
-            self.tuning()[0],
+            number("Damage", 0.),
+            if delay > 0. { 60. / delay } else { 0. },
+            number("WeaponRange", 0.),
+            number("AnimReloadRate", 1.),
         ]
     }
 }
@@ -293,6 +483,29 @@ fn text(tag: &str, value: &str) -> Node {
     let mut node = Node::new(tag);
     node.text = value.to_owned();
     node
+}
+
+fn set_text_field(node: &mut Node, tag: &str, replacement: &str) {
+    if let Some(field) = node.children.iter_mut().find(|field| field.tag == tag) {
+        field.text = replacement.to_owned();
+    } else {
+        node.children.push(text(tag, replacement));
+    }
+}
+
+fn fill_missing_fields(target: &mut Node, reference: &Node, omitted: &str) {
+    let existing: std::collections::HashSet<_> = target
+        .children
+        .iter()
+        .map(|field| field.tag.as_str())
+        .collect();
+    let missing: Vec<_> = reference
+        .children
+        .iter()
+        .filter(|field| field.tag != omitted && !existing.contains(field.tag.as_str()))
+        .cloned()
+        .collect();
+    target.children.extend(missing);
 }
 
 fn value(tag: &str, value: impl ToString) -> Node {
@@ -330,6 +543,7 @@ impl WeaponPackProject {
                     || target.attributes != source.attributes
                     || target.text != source.text
                     || target.children.len() != 1
+                    || source.children.len() != 1
                 {
                     self.metadata.push(file);
                     return;
@@ -412,6 +626,11 @@ impl WeaponPackProject {
             } else if node.text.eq_ignore_ascii_case(slot) {
                 node.text = next_slot.into();
             }
+            for (attribute, value) in &mut node.attributes {
+                if attribute == "key" && value.eq_ignore_ascii_case(previous) {
+                    *value = next.to_owned();
+                }
+            }
             for child in &mut node.children {
                 update(child, previous, next, slot, next_slot);
             }
@@ -473,7 +692,7 @@ impl WeaponPackProject {
         assets: Vec<String>,
     ) -> Result<()> {
         let base = if archetype == Archetype::Throwable {
-            Some(BaseWeapon::Ball)
+            base.or(Some(BaseWeapon::Ball))
         } else {
             base
         };
@@ -482,45 +701,42 @@ impl WeaponPackProject {
             "Base weapon does not match its class"
         );
         self.check_weapon_id(id, None)?;
-        let (group, ammo, sound, clip) = match archetype {
-            Archetype::Pistol => ("GROUP_PISTOL", "AMMO_PISTOL", "AUDIO_ITEM_PISTOL", 12),
-            Archetype::Smg => ("GROUP_SMG", "AMMO_SMG", "AUDIO_ITEM_SMG", 30),
-            Archetype::Rifle => ("GROUP_RIFLE", "AMMO_RIFLE", "AUDIO_ITEM_ASSAULTRIFLE", 30),
-            Archetype::Shotgun => ("GROUP_SHOTGUN", "AMMO_SHOTGUN", "AUDIO_ITEM_PUMPSHOTGUN", 8),
-            Archetype::Sniper => ("GROUP_SNIPER", "AMMO_SNIPER", "AUDIO_ITEM_SNIPERRIFLE", 5),
-            Archetype::Heavy => ("GROUP_MG", "AMMO_MG", "AUDIO_ITEM_COMBATMG", 100),
-            Archetype::Melee => ("GROUP_MELEE", "", "", 0),
-            Archetype::Throwable => ("GROUP_THROWN", "AMMO_BALL", "", 1),
-        };
-        let [damage, rpm, range, reload] = archetype.stats();
-        let (damage, delay, range, clip, sound, ammo) = base.map_or(
-            (damage, 60. / rpm, range, clip, sound, ammo),
-            BaseWeapon::defaults,
-        );
-        let [
-            reload_mp,
-            reload_sp,
-            spread,
-            recoil,
-            recovery,
-            shake,
-            headshot,
-            impact,
-        ] = base.map_or(
-            [reload, reload, 2., 1.5, 2., 1., 18., 0.],
-            BaseWeapon::tuning,
-        );
-        let thrown = base == Some(BaseWeapon::Ball);
-        let (wheel, aiming) = match archetype {
-            Archetype::Pistol => ("WHEEL_PISTOL", "PISTOL_2H_BASE_STRAFE"),
-            Archetype::Smg => ("WHEEL_SMG", "RIFLE_LO_BASE_STRAFE"),
-            Archetype::Rifle => ("WHEEL_RIFLE", "RIFLE_HI_BASE_STRAFE"),
-            Archetype::Shotgun => ("WHEEL_SHOTGUN", "RIFLE_LO_PUMP_STRAFE"),
-            Archetype::Sniper => ("WHEEL_SNIPER", "RIFLE_HI_BASE_STRAFE"),
-            Archetype::Heavy => ("WHEEL_SMG", "MG_LOW_BASE_STRAFE"),
-            Archetype::Melee => ("WHEEL_UNARMED_MELEE", "UNARMED_TARGETING_RESTRAINTS"),
-            Archetype::Throwable => ("WHEEL_THROWABLE_SPECIAL", "PISTOL_2H_BASE_STRAFE"),
-        };
+        let reference = base.unwrap_or(BaseWeapon::for_class(archetype)[0]);
+        let profile = reference
+            .legacy_profile()
+            .context("Missing reference weapon metadata")?;
+        let mut info = profile
+            .child("Item")
+            .context("Missing reference weapon definition")?
+            .clone();
+        if base.is_none() {
+            // Generic presets keep their starting stats and empty attachment list.
+            let [damage, rpm, range, reload] = archetype.stats();
+            let defaults = [
+                value("Damage", damage),
+                value("TimeBetweenShots", format_args!("{:.6}", 60. / rpm)),
+                value("WeaponRange", range),
+                value("ReloadTimeMP", reload),
+                value("ReloadTimeSP", reload),
+                Node::new("AttachPoints"),
+            ];
+            for field in defaults {
+                if let Some(existing) = info.children.iter_mut().find(|node| node.tag == field.tag)
+                {
+                    *existing = field;
+                } else {
+                    info.children.push(field);
+                }
+            }
+        }
+        for (tag, replacement) in [
+            ("Name", id),
+            ("Model", model),
+            ("HumanNameHash", id),
+            ("Slot", &format!("SLOT_{id}")),
+        ] {
+            set_text_field(&mut info, tag, replacement);
+        }
         let texture_dictionary = assets
             .iter()
             .filter_map(|name| {
@@ -530,84 +746,7 @@ impl WeaponPackProject {
             .min_by_key(|stem| !stem.eq_ignore_ascii_case(model))
             .unwrap_or(model)
             .to_owned();
-        let mut aiming_info = Node::new("AimingInfo");
-        aiming_info.attributes = vec![("ref".into(), aiming.into())];
-        let mut ammo_info = Node::new("AmmoInfo");
-        if !ammo.is_empty() {
-            ammo_info.attributes = vec![("ref".into(), ammo.into())];
-        }
-        let mut info = block(
-            "Item",
-            vec![
-                text("Name", id),
-                text("Model", model),
-                text("Audio", sound),
-                text("Slot", &format!("SLOT_{id}")),
-                text(
-                    "DamageType",
-                    if thrown {
-                        "NONE"
-                    } else if clip == 0 {
-                        "MELEE"
-                    } else {
-                        "BULLET"
-                    },
-                ),
-                text(
-                    "FireType",
-                    if thrown {
-                        "PROJECTILE"
-                    } else if clip == 0 {
-                        "MELEE"
-                    } else {
-                        "INSTANT_HIT"
-                    },
-                ),
-                text("WheelSlot", wheel),
-                text("Group", group),
-                ammo_info,
-                aiming_info,
-                value("ClipSize", clip),
-                value("Damage", damage),
-                value("TimeBetweenShots", format!("{delay:.6}")),
-                value("ReloadTimeMP", reload_mp),
-                value("ReloadTimeSP", reload_sp),
-                value("WeaponRange", range),
-                value("AccuracySpread", spread),
-                value("RecoilAccuracyMax", recoil),
-                value("RecoilRecoveryRate", recovery),
-                value("RecoilShakeAmplitude", shake),
-                text("HumanNameHash", id),
-                Node::new("AttachPoints"),
-            ],
-        );
-        info.attributes = vec![("type".into(), "CWeaponInfo".into())];
-        if base.is_some() {
-            info.children.extend([
-                value("HeadShotDamageModifierPlayer", headshot),
-                value("ForceHitPed", impact),
-            ]);
-        }
-        if thrown {
-            info.children.extend([
-                value("ProjectileForce", 10),
-                value("Speed", 2000),
-                text("WeaponFlags", "CarriedInHand CanFreeAim AnimReload Thrown UsableOnFoot UsableInCover DontSwapWeaponIfNoAmmo NonViolent SuppressGunshotEvent NoWheelStats"),
-            ]);
-        }
-        if matches!(base, Some(BaseWeapon::Bat | BaseWeapon::Crowbar)) {
-            let flags = if base == Some(BaseWeapon::Bat) {
-                "CarriedInHand AllowMeleeBlock CanLockonOnFoot TwoHanded MeleeClub UsableOnFoot NoWheelStats"
-            } else {
-                "CarriedInHand AllowMeleeBlock CanLockonOnFoot MeleeClub UsableOnFoot NoWheelStats"
-            };
-            info.children.extend([
-                text("WeaponFlags", flags),
-                value("NetworkPlayerDamageModifier", 1),
-                value("NetworkPedDamageModifier", 1),
-            ]);
-        }
-        self.add_base_animation(id, base);
+        self.add_base_animation(id, reference)?;
         self.weapons.push(WeaponEntry {
             patch: false,
             template: Some(archetype),
@@ -618,80 +757,262 @@ impl WeaponPackProject {
             assets,
         });
         self.add_weapon_slot(id);
-        if !model.is_empty()
-            && !self.metadata.iter().any(|file| {
+        self.add_model_archetype(model, &texture_dictionary, profile.child("ModelArchetype"));
+        Ok(())
+    }
+
+    pub(crate) fn add_model_archetype(
+        &mut self,
+        model: &str,
+        texture_dictionary: &str,
+        reference: Option<&Node>,
+    ) {
+        if model.is_empty()
+            || self.metadata.iter().any(|file| {
                 file.kind == MetaKind::Archetypes
                     && file.root.child("InitDatas").is_some_and(|items| {
                         items
                             .children
                             .iter()
-                            .any(|item| item.field("modelName") == model)
+                            .any(|item| item.field("modelName").eq_ignore_ascii_case(model))
                     })
             })
         {
-            self.append_generated(MetaFile {
-                kind: MetaKind::Archetypes,
-                root: block(
-                    "CWeaponModelInfo__InitDataList",
-                    vec![block(
-                        "InitDatas",
-                        vec![block(
-                            "Item",
-                            vec![
-                                text("modelName", model),
-                                text("txdName", &texture_dictionary),
-                                Node::new("ptfxAssetName"),
-                                value("lodDist", 500.),
-                            ],
-                        )],
-                    )],
-                ),
-            });
+            return;
+        }
+        let mut item = reference.cloned().unwrap_or_else(|| {
+            block(
+                "Item",
+                vec![text("ptfxAssetName", "null"), value("lodDist", 30)],
+            )
+        });
+        item.tag = "Item".into();
+        set_text_field(&mut item, "modelName", model);
+        set_text_field(&mut item, "txdName", texture_dictionary);
+        self.append_generated(MetaFile {
+            kind: MetaKind::Archetypes,
+            root: block(
+                "CWeaponModelInfo__InitDataList",
+                vec![block("InitDatas", vec![item])],
+            ),
+        });
+    }
+
+    pub(crate) fn complete_reference_metadata(&mut self) {
+        // Index existing entries so the saved project's animation edits take precedence.
+        let mut animations = std::collections::HashMap::new();
+        for (file_index, file) in self.metadata.iter().enumerate() {
+            if file.kind != MetaKind::Animations {
+                continue;
+            }
+            let Some((sets_index, sets)) = file
+                .root
+                .children
+                .iter()
+                .enumerate()
+                .find(|(_, node)| node.tag == "WeaponAnimationsSets")
+            else {
+                continue;
+            };
+            for (set_index, set) in sets.children.iter().enumerate() {
+                let Some(set_key) = set.attr("key") else {
+                    continue;
+                };
+                for (entries_index, entries) in set
+                    .children
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, node)| node.tag == "WeaponAnimations")
+                {
+                    for (entry_index, entry) in entries.children.iter().enumerate() {
+                        if let Some(key) = entry.attr("key") {
+                            animations
+                                .entry((set_key.to_owned(), key.to_ascii_uppercase()))
+                                .or_insert((
+                                    file_index,
+                                    sets_index,
+                                    set_index,
+                                    entries_index,
+                                    entry_index,
+                                ));
+                        }
+                    }
+                }
+            }
+        }
+        for weapon in &mut self.weapons {
+            let Some(base) = weapon
+                .base_weapon
+                .or_else(|| weapon.template.map(|class| BaseWeapon::for_class(class)[0]))
+            else {
+                continue;
+            };
+            let Some(profile) = base.legacy_profile() else {
+                continue;
+            };
+            let id = weapon.info.field("Name").to_owned();
+            if id.is_empty() {
+                continue;
+            }
+            if let Some(stock) = profile.child("Item") {
+                fill_missing_fields(&mut weapon.info, stock, "AttachPoints");
+            }
+            let Some(source_sets) = profile.child("WeaponAnimationsSets") else {
+                continue;
+            };
+            let mut missing = Node::new("WeaponAnimationsSets");
+            for set in &source_sets.children {
+                let Some(set_key) = set.attr("key") else {
+                    continue;
+                };
+                let Some(source) = set
+                    .child("WeaponAnimations")
+                    .and_then(|entries| entries.children.first())
+                else {
+                    continue;
+                };
+                let key = (set_key.to_owned(), id.to_ascii_uppercase());
+                if let Some(&(file, sets, set, entries, entry)) = animations.get(&key) {
+                    let target = &mut self.metadata[file].root.children[sets].children[set]
+                        .children[entries]
+                        .children[entry];
+                    fill_missing_fields(target, source, "");
+                } else {
+                    let mut added_set = set.clone();
+                    for animation in &mut added_set.children[0].children {
+                        animation.attributes = vec![("key".into(), id.clone())];
+                    }
+                    missing.children.push(added_set);
+                }
+            }
+            if !missing.children.is_empty() {
+                self.metadata.push(MetaFile {
+                    kind: MetaKind::Animations,
+                    root: block("CWeaponAnimationsSets", vec![missing]),
+                });
+            }
+        }
+        let models: Vec<_> = self
+            .weapons
+            .iter()
+            .filter_map(|weapon| {
+                let base = weapon
+                    .base_weapon
+                    .or_else(|| weapon.template.map(|class| BaseWeapon::for_class(class)[0]))?;
+                let model = weapon.info.field("Model");
+                Some((
+                    model.to_owned(),
+                    model.to_owned(),
+                    base.legacy_profile()?.child("ModelArchetype"),
+                ))
+            })
+            .chain(
+                self.components
+                    .iter()
+                    .filter(|component| component.info.field("Name").starts_with("COMPONENT_VWS_"))
+                    .map(|component| {
+                        let model = component.info.field("Model").to_owned();
+                        (model.clone(), model, None)
+                    }),
+            )
+            .collect();
+        for (model, txd, reference) in models {
+            self.add_model_archetype(&model, &txd, reference);
+        }
+    }
+
+    fn add_base_animation(&mut self, id: &str, base: BaseWeapon) -> Result<()> {
+        let mut sets = base
+            .legacy_profile()
+            .and_then(|profile| profile.child("WeaponAnimationsSets"))
+            .context("Missing reference weapon animations")?
+            .clone();
+        for set in &mut sets.children {
+            for entries in &mut set.children {
+                for animation in &mut entries.children {
+                    animation.attributes = vec![("key".into(), id.into())];
+                }
+            }
+        }
+        self.append_generated(MetaFile {
+            kind: MetaKind::Animations,
+            root: block("CWeaponAnimationsSets", vec![sets]),
+        });
+        if matches!(base, BaseWeapon::Bat | BaseWeapon::Crowbar) {
+            self.add_melee_personality(id, base == BaseWeapon::Bat);
         }
         Ok(())
     }
 
-    fn add_base_animation(&mut self, id: &str, base: Option<BaseWeapon>) {
-        let clips = match base {
-            Some(BaseWeapon::Ball) => vec![
-                text("CoverWeaponClipSetHash", "Cover_Wpn_Thrown_Grenade"),
-                text("MotionClipSetHash", "Wpn_Grenade_WeaponHolding"),
-                text("MotionFilterHash", "BothArms_filter"),
-                text("WeaponClipSetHash", "Wpn_Thrown_Grenade"),
-                text("WeaponClipSetStreamedHash", "Wpn_Thrown_Grenade_Str"),
-            ],
-            Some(BaseWeapon::Bat) => vec![
-                text("MotionClipSetHash", "weapons@melee_2h"),
-                text("WeaponClipSetHash", "melee@holster"),
-                text("MeleeClipSetHash", "melee@large_wpn@streamed_core"),
+    fn add_melee_personality(&mut self, id: &str, two_handed: bool) {
+        let hands = if two_handed { "2H" } else { "1H" };
+        let unholster = format!("UNHOLSTER_{hands}_MELEE");
+        let weapons = || block("Weapons", vec![text("Item", id)]);
+        let grip = value("UseLeftHandIk", two_handed);
+        let clips = block(
+            "Item",
+            vec![
+                text("MovementClipSetId", "MOVE_ACTION@P_M_ZERO@UNARMED@CORE"),
                 text(
-                    "MeleeVariationClipSetHash",
-                    "melee@large_wpn@streamed_variations",
+                    "WeaponClipSetId",
+                    &format!("MOVE_ACTION@GENERIC@{hands}_MELEE_WEAPON@UPPER"),
                 ),
+                text("WeaponClipFilterId", "UpperbodyAndIk_filter"),
+                grip,
+                text("UnholsterClipSetId", "MOVE_ACTION@P_M_ZERO@HOLSTER"),
+                text("UnholsterClipData", &unholster),
             ],
-            Some(BaseWeapon::Crowbar) => vec![
-                text("MotionClipSetHash", "weapons@melee_1h"),
-                text("WeaponClipSetHash", "melee@holster"),
-                text("MeleeClipSetHash", "melee@small_wpn@streamed_core"),
-                text(
-                    "MeleeVariationClipSetHash",
-                    "melee@small_wpn@streamed_variations",
-                ),
-            ],
-            _ => return,
-        };
-        let mut animation = block("Item", clips);
-        animation.children.push(value("AnimFireRateModifier", 1));
-        animation.attributes.push(("key".into(), id.into()));
-        let mut default_set = block("Item", vec![block("WeaponAnimations", vec![animation])]);
-        default_set
-            .attributes
-            .push(("key".into(), "Default".into()));
-        self.append_generated(MetaFile {
-            kind: MetaKind::Animations,
+        );
+        let modes = ["DEFAULT_ACTION", "MP_FEMALE_ACTION"].map(|name| {
+            block(
+                "Item",
+                vec![
+                    text("Name", name),
+                    block(
+                        "MovementModes",
+                        vec![block(
+                            "Item",
+                            vec![block(
+                                "Item",
+                                vec![weapons(), block("ClipSets", vec![clips.clone()])],
+                            )],
+                        )],
+                    ),
+                ],
+            )
+        });
+        self.metadata.push(MetaFile {
+            kind: MetaKind::Personality,
             root: block(
-                "CWeaponAnimationsSets",
-                vec![block("WeaponAnimationsSets", vec![default_set])],
+                "CPedModelInfo__PersonalityDataList",
+                vec![
+                    block(
+                        "MovementModeUnholsterData",
+                        vec![block(
+                            "Item",
+                            vec![
+                                text("Name", "UNHOLSTER_UNARMED"),
+                                block(
+                                    "UnholsterClips",
+                                    vec![block(
+                                        "Item",
+                                        vec![
+                                            weapons(),
+                                            text(
+                                                "Clip",
+                                                &format!(
+                                                    "unarmed_holster_{}_melee",
+                                                    hands.to_ascii_lowercase()
+                                                ),
+                                            ),
+                                        ],
+                                    )],
+                                ),
+                            ],
+                        )],
+                    ),
+                    block("MovementModes", modes.to_vec()),
+                ],
             ),
         });
     }
@@ -721,7 +1042,12 @@ impl WeaponPackProject {
             }
         }
         copy.patch = false;
-        self.add_base_animation(&id, copy.base_weapon);
+        if let Some(base) = copy
+            .base_weapon
+            .or_else(|| copy.template.map(|class| BaseWeapon::for_class(class)[0]))
+        {
+            self.add_base_animation(&id, base)?;
+        }
         self.weapons.push(copy);
         self.add_weapon_slot(&id);
         Ok(self.weapons.len() - 1)

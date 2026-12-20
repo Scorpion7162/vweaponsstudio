@@ -974,6 +974,7 @@ const SOUND_SETS: &[(&str, &str)] = &[
     ("AUDIO_ITEM_MICROSMG", "Micro SMG"),
     ("AUDIO_ITEM_SMG", "SMG"),
     ("AUDIO_ITEM_ASSAULTRIFLE", "Assault Rifle"),
+    ("AUDIO_ITEM_COMPACT_RIFLE", "Compact Rifle"),
     ("AUDIO_ITEM_CARBINERIFLE", "Carbine Rifle"),
     ("AUDIO_ITEM_PUMPSHOTGUN", "Pump Shotgun"),
     ("AUDIO_ITEM_ASSAULTSHOTGUN", "Assault Shotgun"),
@@ -1028,6 +1029,7 @@ fn archetype_icon(archetype: Archetype) -> &'static str {
         Archetype::Heavy => "heavy",
         Archetype::Melee => "melee",
         Archetype::Throwable => "ball",
+        Archetype::Utility => "build",
     }
 }
 
@@ -1046,6 +1048,11 @@ fn weapon_archetype(template: Option<Archetype>, entry: &Node) -> Archetype {
         "GROUP_MG" | "GROUP_HEAVY" => Archetype::Heavy,
         "GROUP_MELEE" | "GROUP_UNARMED" => Archetype::Melee,
         "GROUP_THROWN" => Archetype::Throwable,
+        "GROUP_PETROLCAN"
+        | "GROUP_FIREEXTINGUISHER"
+        | "GROUP_DIGISCANNER"
+        | "GROUP_HACKINGDEVICE"
+        | "GROUP_METALDETECTOR" => Archetype::Utility,
         _ => Archetype::Pistol,
     })
 }
@@ -1832,6 +1839,17 @@ impl Render for Editor {
         if !export_open && let Some(position) = self.dialogs.entry_menu {
             view = view.child(self.entry_context_menu(position, cx));
         }
+        if self.error_notice.is_some() && self.error_timer.is_none() {
+            self.error_timer = Some(cx.spawn(async |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(5))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.dismiss_error();
+                    cx.notify();
+                });
+            }));
+        }
         view.when_some(self.error_notice.clone(), |view, msg| {
             let invalid = self
                 .input
@@ -1853,19 +1871,20 @@ impl Render for Editor {
                     .bg(rgb(0x521d22))
                     .text_color(rgb(0xffeeee))
                     .text_size(px(14.))
-                    .child(div().flex_1().child(msg))
+                    .child(div().flex_1().min_w_0().child(msg))
                     .when(invalid, |d| d.child("Esc to cancel"))
-                    .when(!invalid, |d| {
-                        d.child(bare_control("dismiss-error", "×").on_click(cx.listener(
-                            |this, _, _, cx| {
-                                if this.error_notice.as_ref() == Some(&this.status) {
-                                    this.status.clear();
-                                }
-                                this.error_notice = None;
+                    .child(
+                        bare_control("dismiss-error", "×")
+                            .flex_shrink_0()
+                            .tooltip(|_, cx| {
+                                cx.new(|_| FullValueTooltip("Dismiss error".into())).into()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.error_timer = None;
+                                this.dismiss_error();
                                 cx.notify();
-                            },
-                        )))
-                    }),
+                            })),
+                    ),
             )
         })
     }

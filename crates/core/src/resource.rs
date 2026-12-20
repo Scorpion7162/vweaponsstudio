@@ -154,19 +154,20 @@ impl WeaponEntry {
         let group = self.info.field("Group").to_ascii_uppercase();
         if self.inventory_throwable()
             || group == "GROUP_MELEE"
+            || group == "GROUP_UNARMED"
             || self.info.field("FireType").eq_ignore_ascii_case("MELEE")
         {
             return None;
         }
         if let Some(base) = self.base_weapon {
-            return Some(match base {
+            let ammo = match base {
                 Base::Pistol | Base::CombatPistol | Base::AppPistol | Base::Smg | Base::MiniSmg => {
                     "ammo-9"
                 }
                 Base::Pistol50 => "ammo-50",
                 Base::HeavyPistol | Base::SnsPistol | Base::MicroSmg => "ammo-45",
                 Base::Revolver => "ammo-44",
-                Base::AssaultRifle | Base::Mg => "ammo-rifle2",
+                Base::AssaultRifle | Base::CompactRifle | Base::Mg => "ammo-rifle2",
                 Base::AssaultSmg
                 | Base::CarbineRifle
                 | Base::AdvancedRifle
@@ -176,7 +177,11 @@ impl WeaponEntry {
                 Base::SniperRifle | Base::MarksmanRifle => "ammo-sniper",
                 Base::HeavySniper => "ammo-heavysniper",
                 Base::Bat | Base::Crowbar | Base::Ball => return None,
-            });
+                _ => "",
+            };
+            if !ammo.is_empty() {
+                return Some(ammo);
+            }
         }
         let ammo = self
             .info
@@ -191,8 +196,10 @@ impl WeaponEntry {
             .to_ascii_uppercase();
         match ammo.as_str() {
             "AMMO_RPG" | "AMMO_HOMINGLAUNCHER" => return Some("ammo-rocket"),
-            "AMMO_GRENADELAUNCHER" => return Some("ammo-grenade"),
-            "AMMO_EMPLAUNCHER" => return Some("ammo-emp"),
+            "AMMO_GRENADELAUNCHER" | "AMMO_GRENADELAUNCHER_SMOKE" | "AMMO_COMPACTLAUNCHER" => {
+                return Some("ammo-grenade");
+            }
+            "AMMO_EMPLAUNCHER" | "AMMO_EMPLAUNCHER_XM3" => return Some("ammo-emp"),
             "AMMO_FIREWORK" => return Some("ammo-firework"),
             "AMMO_FLAREGUN" => return Some("ammo-flare"),
             "AMMO_MUSKET" => return Some("ammo-musket"),
@@ -201,7 +208,11 @@ impl WeaponEntry {
         }
         let id = self.info.field("Name").to_ascii_uppercase();
         let audio = self.info.field("Audio").to_ascii_uppercase();
-        let model_hint = id.strip_prefix("WEAPON_").unwrap_or(&id);
+        let base_id = self
+            .base_weapon
+            .and_then(Base::legacy_weapon_name)
+            .unwrap_or(&id);
+        let model_hint = base_id.strip_prefix("WEAPON_").unwrap_or(base_id);
         let sound_hint = audio.strip_prefix("AUDIO_ITEM_").unwrap_or(&audio);
         for hint in [model_hint, sound_hint] {
             match hint {
@@ -559,7 +570,305 @@ impl SourceLayout {
         }
     }
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ComponentKind {
+    Magazine,
+    Scope,
+    SecondaryScope,
+    Suppressor,
+    MuzzleBrake,
+    Grip,
+    Flashlight,
+    Barrel,
+}
+
+impl ComponentKind {
+    pub const ALL: [Self; 8] = [
+        Self::Magazine,
+        Self::Scope,
+        Self::SecondaryScope,
+        Self::Suppressor,
+        Self::MuzzleBrake,
+        Self::Grip,
+        Self::Flashlight,
+        Self::Barrel,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Magazine => "Magazine",
+            Self::Scope => "Scope",
+            Self::SecondaryScope => "Secondary scope",
+            Self::Suppressor => "Suppressor",
+            Self::MuzzleBrake => "Muzzle brake",
+            Self::Grip => "Grip",
+            Self::Flashlight => "Flashlight",
+            Self::Barrel => "Barrel",
+        }
+    }
+
+    pub fn weapon_bone(self) -> &'static str {
+        match self {
+            Self::Magazine => "WAPClip",
+            Self::Scope => "WAPScop",
+            Self::SecondaryScope => "WAPScop_2",
+            Self::Suppressor | Self::MuzzleBrake => "WAPSupp",
+            Self::Grip => "WAPGrip",
+            Self::Flashlight => "WAPFlsh",
+            Self::Barrel => "WAPBarrel",
+        }
+    }
+
+    fn preset(self) -> Node {
+        static PRESETS: std::sync::OnceLock<Node> = std::sync::OnceLock::new();
+        let key = format!(
+            "{:?}",
+            if self == Self::SecondaryScope {
+                Self::Scope
+            } else {
+                self
+            }
+        );
+        let mut item = PRESETS
+            .get_or_init(|| {
+                Node::parse(include_str!("component_presets.xml"))
+                    .expect("Bundled component presets are valid XML")
+            })
+            .children
+            .iter()
+            .find(|item| item.attr("key") == Some(&key))
+            .expect("Every component kind has a bundled preset")
+            .clone();
+        item.attributes.retain(|(name, _)| name != "key");
+        item
+    }
+
+    fn id_suffix(self) -> &'static str {
+        match self {
+            Self::Magazine => "CLIP",
+            Self::Scope | Self::SecondaryScope => "SCOPE",
+            Self::Suppressor => "SUPP",
+            Self::MuzzleBrake => "MUZZLE",
+            Self::Grip => "GRIP",
+            Self::Flashlight => "FLSH",
+            Self::Barrel => "BARREL",
+        }
+    }
+}
+
 impl WeaponPackProject {
+    pub fn link_component(
+        &mut self,
+        weapon_index: usize,
+        kind: ComponentKind,
+        asset: &str,
+    ) -> Result<String> {
+        asset_name(asset)?;
+        let (model, extension) = asset.rsplit_once('.').context("Choose a component .ydr")?;
+        ensure!(
+            extension.eq_ignore_ascii_case("ydr") && self.assets.contains(asset),
+            "Choose a component .ydr from the project assets"
+        );
+        let weapon = &self
+            .weapons
+            .get(weapon_index)
+            .context("Select a weapon")?
+            .info;
+        let weapon_model = weapon.field("Model");
+        ensure!(
+            !model.eq_ignore_ascii_case(weapon_model)
+                && !model.to_ascii_lowercase().ends_with("_hi")
+                && !model.to_ascii_lowercase().ends_with("+hi"),
+            "Choose a component model, separate from the main weapon model"
+        );
+        // Some stock weapons use a secondary scope or combined light/laser mount.
+        let mut bone = kind.weapon_bone();
+        if let Some(points) = weapon.child("AttachPoints") {
+            let alternate = match kind {
+                ComponentKind::Scope => "WAPScop_2",
+                ComponentKind::Flashlight => "WAPFlshLasr",
+                _ => bone,
+            };
+            if !points
+                .children
+                .iter()
+                .any(|point| point.field("AttachBone").eq_ignore_ascii_case(bone))
+                && points
+                    .children
+                    .iter()
+                    .any(|point| point.field("AttachBone").eq_ignore_ascii_case(alternate))
+            {
+                bone = alternate;
+            }
+        }
+        let points = weapon
+            .child("AttachPoints")
+            .into_iter()
+            .flat_map(|node| &node.children);
+        let linked_components = points
+            .filter(|point| point.field("AttachBone").eq_ignore_ascii_case(bone))
+            .filter_map(|point| point.child("Components"))
+            .flat_map(|list| &list.children)
+            .collect::<Vec<_>>();
+        for reference in &linked_components {
+            if self.components.iter().any(|component| {
+                component
+                    .info
+                    .field("Name")
+                    .eq_ignore_ascii_case(reference.field("Name"))
+                    && component.info.field("Model").eq_ignore_ascii_case(model)
+            }) {
+                return Ok(reference.field("Name").to_owned());
+            }
+        }
+        let is_default = kind == ComponentKind::Magazine
+            && !linked_components.iter().any(|reference| {
+                reference
+                    .child("Default")
+                    .and_then(|node| node.attr("value"))
+                    == Some("true")
+            });
+        let weapon_name = weapon.field("Name").to_ascii_uppercase();
+        let stem = weapon_name.strip_prefix("WEAPON_").unwrap_or(&weapon_name);
+        ensure!(
+            !stem.is_empty() && stem.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'),
+            "Give the weapon a valid identifier before linking a component"
+        );
+        let hashes = self
+            .components
+            .iter()
+            .map(|entry| hash_name(entry.info.field("Name")))
+            .chain(
+                linked_components
+                    .iter()
+                    .map(|entry| hash_name(entry.field("Name"))),
+            )
+            .collect::<BTreeSet<_>>();
+        let name = (1..=hashes.len() + 1)
+            .map(|slot| format!("COMPONENT_VWS_{stem}_{}_{slot:02}", kind.id_suffix()))
+            .find(|name| !hashes.contains(&hash_name(name)))
+            .context("Could not generate a unique component ID")?;
+        let capacity = weapon
+            .child("ClipSize")
+            .and_then(|node| node.attr("value"))
+            .and_then(|value| value.parse::<u16>().ok())
+            .filter(|&value| value > 0)
+            .unwrap_or(1);
+        let text = |tag, value: &str| {
+            let mut node = Node::new(tag);
+            node.text = value.to_owned();
+            node
+        };
+        let attribute = |tag, key: &str, value: &str| {
+            let mut node = Node::new(tag);
+            node.attributes.push((key.into(), value.into()));
+            node
+        };
+        let mut component = kind.preset();
+        component.children.insert(0, text("Model", model));
+        component.children.insert(0, text("Name", &name));
+        if kind == ComponentKind::Magazine {
+            component.children.push(text("WeaponAttachBone", bone));
+            for field in &mut component.children {
+                match field.tag.as_str() {
+                    "ClipSize" => field.attributes = vec![("value".into(), capacity.to_string())],
+                    "LocName" if !is_default => field.text = "WCT_CLIP2".into(),
+                    "LocDesc" if !is_default => field.text = "WCD_CLIP2".into(),
+                    _ => {}
+                }
+            }
+        }
+        let mut root = Node::new(MetaKind::Components.schema().2);
+        list(&mut root, "Infos").push(component);
+        self.add_metadata(MetaFile {
+            kind: MetaKind::Components,
+            root,
+        });
+
+        self.add_model_archetype(model, model, None);
+        let points = list(&mut self.weapons[weapon_index].info, "AttachPoints");
+        let point = points
+            .iter()
+            .position(|point| point.field("AttachBone").eq_ignore_ascii_case(bone))
+            .unwrap_or_else(|| {
+                let mut point = Node::new("Item");
+                point.children.push(text("AttachBone", bone));
+                points.push(point);
+                points.len() - 1
+            });
+        let mut reference = Node::new("Item");
+        reference.children.extend([
+            text("Name", &name),
+            attribute(
+                "Default",
+                "value",
+                if is_default { "true" } else { "false" },
+            ),
+        ]);
+        list(&mut points[point], "Components").push(reference);
+        Ok(name)
+    }
+
+    pub fn set_default_magazine(
+        &mut self,
+        weapon_index: usize,
+        point_index: usize,
+        component_index: usize,
+    ) -> Result<()> {
+        let weapon = &mut self
+            .weapons
+            .get_mut(weapon_index)
+            .context("Select a weapon")?
+            .info;
+        let points = weapon
+            .children
+            .iter_mut()
+            .find(|node| node.tag == "AttachPoints")
+            .context("This weapon has no attachment points")?;
+        let is_clip_point =
+            |point: &Node| point.field("AttachBone").eq_ignore_ascii_case("WAPClip");
+        let selected = points
+            .children
+            .get(point_index)
+            .filter(|point| is_clip_point(point))
+            .and_then(|point| point.child("Components"))
+            .and_then(|components| components.children.get(component_index))
+            .context("Select a magazine attachment")?;
+        ensure!(
+            !selected.field("Name").is_empty(),
+            "The magazine needs a component ID"
+        );
+
+        // Imported weapons can have multiple WAPClip entries.
+        for (pi, point) in points.children.iter_mut().enumerate() {
+            if !is_clip_point(point) {
+                continue;
+            }
+            if let Some(components) = point
+                .children
+                .iter_mut()
+                .find(|node| node.tag == "Components")
+            {
+                for (ci, reference) in components.children.iter_mut().enumerate() {
+                    let is_default = (pi, ci) == (point_index, component_index);
+                    let mut flag = Node::new("Default");
+                    flag.attributes
+                        .push(("value".into(), is_default.to_string()));
+                    if let Some(existing) = reference
+                        .children
+                        .iter_mut()
+                        .find(|node| node.tag == "Default")
+                    {
+                        *existing = flag;
+                    } else {
+                        reference.children.push(flag);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn add_metadata(&mut self, file: MetaFile) {
         self.add_indexed_metadata(file, &assets_by_model(&self.assets));
     }
@@ -639,6 +948,39 @@ impl WeaponPackProject {
             }
         }
         let removed = self.weapons.remove(index);
+        let name = removed.info.field("Name");
+        if !self
+            .weapons
+            .iter()
+            .any(|entry| entry.info.field("Name").eq_ignore_ascii_case(name))
+        {
+            let generated_start = self.source_layout.as_ref().map_or(0, Vec::len);
+            for file in &mut self.metadata[generated_start..] {
+                if file.kind == MetaKind::Animations
+                    && let Some(sets) = file
+                        .root
+                        .children
+                        .iter_mut()
+                        .find(|node| node.tag == "WeaponAnimationsSets")
+                {
+                    for set in &mut sets.children {
+                        for animations in &mut set.children {
+                            if animations.tag == "WeaponAnimations" {
+                                animations.children.retain(|entry| {
+                                    !entry
+                                        .attr("key")
+                                        .is_some_and(|key| key.eq_ignore_ascii_case(name))
+                                });
+                            }
+                        }
+                        set.children.retain(|node| {
+                            node.tag != "WeaponAnimations" || !node.children.is_empty()
+                        });
+                    }
+                    sets.children.retain(|set| !set.children.is_empty());
+                }
+            }
+        }
         let slot = removed.info.field("Slot");
         if !slot.is_empty()
             && !self
@@ -861,6 +1203,7 @@ impl WeaponPackProject {
             if !bone.is_empty()
                 && ![
                     "WAPClip",
+                    "WAPBarrel",
                     "WAPScop",
                     "WAPScop_2",
                     "WAPFlsh",
@@ -1020,6 +1363,32 @@ impl WeaponPackProject {
     ) -> Result<(BTreeMap<String, String>, ExportGuide)> {
         let mut files = self.compile()?;
         let guide = self.export_guide(name, zip, options)?;
+        let mut names_script = String::new();
+        let mut registered = BTreeSet::new();
+        for weapon in self.weapons.iter().filter(|weapon| !weapon.patch) {
+            let id = weapon.info.field("Name");
+            let key = weapon.info.field("HumanNameHash");
+            let key = if key.is_empty() { id } else { key };
+            if !registered.insert(key.to_ascii_uppercase()) {
+                continue;
+            }
+            let label = options
+                .inventory_items
+                .get(id)
+                .map_or_else(|| weapon.inventory_item().label, |item| item.label.clone());
+            names_script.push_str(&format!(
+                "AddTextEntry('{}', '{}')\n",
+                escape_inventory_label(key),
+                escape_inventory_label(&label),
+            ));
+        }
+        if !names_script.is_empty() {
+            files.insert("cl_weaponnames.lua".into(), names_script);
+            files
+                .get_mut("fxmanifest.lua")
+                .context("Missing resource manifest")?
+                .push_str("\nclient_script 'cl_weaponnames.lua'\n");
+        }
         files.insert("INSTALL.md".into(), guide.instructions.clone());
         if options.spawn_names {
             let names: Vec<_> = self

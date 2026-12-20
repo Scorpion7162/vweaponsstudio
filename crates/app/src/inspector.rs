@@ -398,11 +398,97 @@ impl Editor {
                     ),
             );
         }
+        if self.selection.components {
+            return files;
+        }
         let mut attachments = card()
             .flex()
             .flex_col()
             .gap_2()
             .child(heading("ATTACHMENTS"));
+        attachments =
+            attachments.child(button("add-component", "plus", "Add component…").on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.dialogs.attachment_picker = None;
+                    this.dialogs.component_picker = this
+                        .dialogs
+                        .component_picker
+                        .is_none()
+                        .then_some(ComponentKind::Magazine);
+                    cx.notify();
+                }),
+            ));
+        if let Some(kind) = self.dialogs.component_picker {
+            let types = ComponentKind::ALL
+                .into_iter()
+                .enumerate()
+                .map(|(index, option)| {
+                    button(
+                        ("component-type", index),
+                        if kind == option { "check" } else { "mesh" },
+                        option.label(),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.dialogs.component_picker = Some(option);
+                        cx.notify();
+                    }))
+                });
+            let main_models: std::collections::HashSet<_> = project
+                .weapons
+                .iter()
+                .map(|weapon| weapon.info.field("Model").to_ascii_lowercase())
+                .collect();
+            let mut models: Vec<_> = project
+                .assets
+                .iter()
+                .filter(|asset| {
+                    let lower = asset.to_ascii_lowercase();
+                    lower.strip_suffix(".ydr").is_some_and(|model| {
+                        !model.ends_with("_hi")
+                            && !model.ends_with("+hi")
+                            && !main_models.contains(model)
+                    })
+                })
+                .collect();
+            let weapon_prefix = entry.field("Model").to_ascii_lowercase();
+            models.sort_by_cached_key(|asset| {
+                let name = asset.to_ascii_lowercase();
+                (!name.starts_with(&weapon_prefix), name)
+            });
+            let mut picker = div()
+                .id("component-models")
+                .max_h(px(200.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap_1();
+            for (index, model) in models.into_iter().enumerate() {
+                let model = model.clone();
+                picker = picker.child(
+                    button(("component-model", index), "mesh", model.clone()).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            let result = this.link_component(kind, &model);
+                            this.report(result, cx);
+                        }),
+                    ),
+                );
+            }
+            attachments = attachments
+                .child(div().flex().flex_wrap().gap_1().children(types))
+                .child(format!(
+                    "Choose a model for {}.",
+                    kind.label().to_ascii_lowercase()
+                ))
+                .child(picker)
+                .child(
+                    button("import-component", "folder", "Import model…").on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            let result = this.import_component_model(kind);
+                            this.report(result, cx);
+                        },
+                    )),
+                );
+        }
         let (point_root, points) = entry
             .children
             .iter()
@@ -419,13 +505,14 @@ impl Editor {
             let name = component.info.field("Name");
             names.insert(name.to_ascii_lowercase());
             if !name.is_empty() {
+                let bone = component.info.field("WeaponAttachBone");
+                let key = if bone.is_empty() {
+                    component.info.field("AttachBone")
+                } else {
+                    bone
+                };
                 by_bone
-                    .entry(
-                        component
-                            .info
-                            .field("WeaponAttachBone")
-                            .to_ascii_lowercase(),
-                    )
+                    .entry(key.to_ascii_lowercase())
                     .or_default()
                     .push(name);
             }
@@ -434,7 +521,8 @@ impl Editor {
             let group = match point.field("AttachBone") {
                 "WAPClip" => "Magazine",
                 "WAPScop" | "WAPScop_2" => "Scope",
-                "WAPSupp" => "Suppressor",
+                "WAPSupp" => "Muzzle",
+                "WAPBarrel" => "Barrel",
                 "WAPGrip" => "Grip",
                 "WAPFlsh" | "WAPFlshLasr" => "Flashlight",
                 _ => "Attachment",
@@ -446,13 +534,32 @@ impl Editor {
                 .find(|(_, child)| child.tag == "Components")
             {
                 let bone = point.field("AttachBone");
-                let bone_components = by_bone
-                    .get(&bone.to_ascii_lowercase())
-                    .map(Vec::as_slice)
-                    .unwrap_or_default();
+                let component_bone = match bone {
+                    "WAPClip" => "AAPClip",
+                    "WAPScop" | "WAPScop_2" => "AAPScop",
+                    "WAPSupp" => "AAPSupp",
+                    "WAPGrip" => "AAPGrip",
+                    "WAPFlsh" | "WAPFlshLasr" => "AAPFlsh",
+                    "WAPBarrel" => "AAPBarrel",
+                    _ => bone,
+                };
+                let bone = bone.to_ascii_lowercase();
+                let component_bone = component_bone.to_ascii_lowercase();
+                let bone_components: std::collections::BTreeSet<_> = [&bone, &component_bone]
+                    .into_iter()
+                    .filter_map(|key| by_bone.get(key))
+                    .flatten()
+                    .copied()
+                    .collect();
                 for (component_index, component) in entries.children.iter().enumerate() {
                     let name = component.field("Name");
                     let attachment_key = (point_index, component_index);
+                    let magazine = bone.eq_ignore_ascii_case("WAPClip");
+                    let default_magazine = magazine
+                        && component
+                            .child("Default")
+                            .and_then(|flag| flag.attr("value"))
+                            .is_some_and(|value| value.eq_ignore_ascii_case("true"));
                     let compatible: Vec<_> = bone_components
                         .iter()
                         .copied()
@@ -491,6 +598,25 @@ impl Editor {
                                     .text_size(px(11.))
                                     .child(name.to_owned()),
                             )
+                            .when(default_magazine, |row| {
+                                row.child(div().child(badge("Default magazine", 0x22a864)))
+                            })
+                            .when(magazine && !default_magazine && !name.is_empty(), |row| {
+                                row.child(
+                                    button(
+                                        ("default-magazine", point_index * 65536 + component_index),
+                                        "check",
+                                        "Set as default",
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            let result = this
+                                                .set_default_magazine(point_index, component_index);
+                                            this.report(result, cx);
+                                        },
+                                    )),
+                                )
+                            })
                             .when(!compatible.is_empty() && name_index.is_some(), |row| {
                                 row.child(
                                     button(
@@ -503,6 +629,7 @@ impl Editor {
                                     )
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
+                                            this.dialogs.component_picker = None;
                                             this.dialogs.attachment_picker =
                                                 if this.dialogs.attachment_picker
                                                     == Some(attachment_key)

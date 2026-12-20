@@ -109,3 +109,7 @@ If your AI tool supports MCP, add this to its MCP settings. Replace the example 
 ```
 
 Restart your AI tool and give it the folder of a saved vWeapons Studio project. It can read the project and preview the files the app would export.
+
+### Google Drive for desktop on Windows
+
+If Windows says the path contains an untrusted mount point, change Google Drive for desktop's streaming location from **Folder** to **Drive letter**, or switch My Drive to **Mirror files** and select the mirrored local folder. Studio uses the Windows file picker and needs a path Windows can traverse. You can also drag an accessible resource folder, project folder, or replacement metadata file from Explorer onto Studio.

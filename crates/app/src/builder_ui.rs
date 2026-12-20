@@ -78,9 +78,9 @@ const STATS: [Stat; 4] = [
         rpm: false,
     },
     Stat {
-        tags: &["ReloadTimeMP", "ReloadTimeSP"],
-        label: "Reload time",
-        unit: "s",
+        tags: &["AnimReloadRate"],
+        label: "Reload animation speed",
+        unit: "×",
         max: 12.,
         step: 0.05,
         rpm: false,
@@ -156,6 +156,28 @@ impl Editor {
         self.report(result, cx);
     }
 
+    fn add_reload_animation_rate(&mut self) -> Result<()> {
+        ensure!(!self.transferring, "Wait for the current resource transfer");
+        self.commit_input()?;
+        let (_, project) = self.project.as_mut().context("Open a project first")?;
+        let index = self.selection.selected;
+        let info = &mut project
+            .weapons
+            .get_mut(index)
+            .context("Select a weapon")?
+            .info;
+        if info.child("AnimReloadRate").is_none() {
+            let mut rate = Node::new("AnimReloadRate");
+            rate.attributes.push(("value".into(), "1".into()));
+            info.children.push(rate);
+            self.dirty_entries.insert((false, index));
+            self.preview = None;
+            self.render_cache.clear();
+            self.save_pending = true;
+        }
+        Ok(())
+    }
+
     fn stat_row(
         &self,
         entry: &Node,
@@ -184,14 +206,24 @@ impl Editor {
                 .text_size(px(15.))
                 .text_color(rgb(theme_color(MUTED)))
                 .child(stat.label)
-                .child("Unavailable in this metadata")
+                .child(if ordinal == 3 {
+                    control("add-reload-rate", "Enable reload animation speed")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let result = this.add_reload_animation_rate();
+                            this.report(result, cx);
+                        }))
+                        .into_any_element()
+                } else {
+                    div()
+                        .child("Unavailable in this metadata")
+                        .into_any_element()
+                })
                 .into_any_element();
         };
         let stat = Stat {
             max: stat.max.max(stored).max(reference),
             ..stat
         };
-        let automatic = stat.label == "Reload time" && stored < 0.;
         let numeric = move |value: f64| {
             if stat.rpm {
                 format!("{value:.0}")
@@ -201,20 +233,13 @@ impl Editor {
         };
         let target = Target::Stat(path, attribute, stat.rpm);
         let active = self.input.as_ref().filter(|s| s.target == target);
-        let text = active.map(|s| s.text().to_owned()).unwrap_or_else(|| {
-            if automatic {
-                "Auto (Anim)".into()
-            } else {
-                numeric(stored)
-            }
-        });
+        let text = active.map_or_else(|| numeric(stored), |s| s.text().to_owned());
         let displayed = text
             .parse::<f64>()
             .ok()
             .filter(|number| number.is_finite())
             .unwrap_or(stored);
         let span = (displayed / stat.max).clamp(0., 1.) as f32;
-        let show_thumb = !automatic || displayed >= 0.;
         let baseline = (reference / stat.max).clamp(0., 1.) as f32;
         let dragging = active.is_some() && self.stat_drag.is_some();
         let measured = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
@@ -238,14 +263,7 @@ impl Editor {
                     {
                         return;
                     }
-                    this.begin_input(
-                        Target::Stat(path, attribute, stat.rpm),
-                        if automatic {
-                            String::new()
-                        } else {
-                            numeric(stored)
-                        },
-                    );
+                    this.begin_input(Target::Stat(path, attribute, stat.rpm), numeric(stored));
                     this.stat_drag = Some(StatDrag { stat, bounds });
                     this.update_stat_drag(event.position.x, cx);
                     this.preview = None;
@@ -290,15 +308,13 @@ impl Editor {
                             },
                             rgb(theme_color(MUTED)),
                         ));
-                        if show_thumb {
-                            window.paint_quad(fill(
-                                Bounds {
-                                    origin: center + point(travel * span - px(8.), px(-8.)),
-                                    size: size(px(16.), px(16.)),
-                                },
-                                rgb(theme_color(ACCENT)),
-                            ));
-                        }
+                        window.paint_quad(fill(
+                            Bounds {
+                                origin: center + point(travel * span - px(8.), px(-8.)),
+                                size: size(px(16.), px(16.)),
+                            },
+                            rgb(theme_color(ACCENT)),
+                        ));
                     },
                 )
                 .size_full(),
@@ -320,31 +336,23 @@ impl Editor {
             self.text_input(
                 ("stat-text", ordinal),
                 Target::Stat(path, attribute, stat.rpm),
-                if automatic && active.is_none() {
-                    String::new()
-                } else {
-                    text
-                },
-                if automatic { "Auto (Anim)" } else { "" },
+                text,
+                "",
                 cx,
             )
             .into_any_element()
         };
-        let delta = if displayed < 0. && stat.label == "Reload time" {
-            format!("— vs {}", preset_label)
-        } else {
-            let change = displayed - reference;
-            format!(
-                "{}{} vs {}",
-                if change > 0. { "+" } else { "" },
-                if stat.rpm {
-                    format!("{change:.0}")
-                } else {
-                    number(change)
-                },
-                preset_label
-            )
-        };
+        let change = displayed - reference;
+        let delta = format!(
+            "{}{} vs {}",
+            if change > 0. { "+" } else { "" },
+            if stat.rpm {
+                format!("{change:.0}")
+            } else {
+                number(change)
+            },
+            preset_label
+        );
         div()
             .w_full()
             .max_w(px(550.))
@@ -364,18 +372,13 @@ impl Editor {
                     .gap_2()
                     .child(slider)
                     .child(
-                        value_field(
-                            4000 + ordinal,
-                            value,
-                            132.,
-                            (!(automatic && active.is_none())).then_some(stat.unit),
-                        )
-                        .bg(rgb(theme_color(INPUT)))
-                        .border_1()
-                        .border_color(rgb(theme_color(if dragging { ACCENT } else { LINE })))
-                        .font_family(MONO)
-                        .text_size(px(15.))
-                        .overflow_hidden(),
+                        value_field(4000 + ordinal, value, 132., Some(stat.unit))
+                            .bg(rgb(theme_color(INPUT)))
+                            .border_1()
+                            .border_color(rgb(theme_color(if dragging { ACCENT } else { LINE })))
+                            .font_family(MONO)
+                            .text_size(px(15.))
+                            .overflow_hidden(),
                     )
                     .child(
                         if let Some(raw) = self.preset_change(entry, &[path], Some(attribute)) {
@@ -485,7 +488,10 @@ impl Editor {
                 .get(self.selection.selected)
                 .and_then(|entry| entry.base_weapon)
         });
-        let base = specific_base.map_or_else(|| preset.stats(), BaseWeapon::stats);
+        let mut base = specific_base.map_or_else(|| preset.stats(), BaseWeapon::stats);
+        if specific_base.is_none() {
+            base[3] = 1.;
+        }
         let preset_label = specific_base.map_or_else(|| preset.label(), BaseWeapon::label);
         let heading_card =
             |title: &'static str, glyph, section: Section, cx: &mut Context<Self>| {
@@ -532,7 +538,7 @@ impl Editor {
             |card| {
                 card.when(matches!(specific_base, Some(BaseWeapon::Bat | BaseWeapon::Crowbar)), |card| {
                     card.child(div().text_size(px(13.)).text_color(rgb(theme_color(MUTED)))
-                        .child("Melee damage comes from the game's combat rules. Use the multiplayer damage multipliers below to tune it."))
+                        .child("Melee damage follows the game's combat rules. Use the multiplayer damage multipliers below to tune it."))
                 }).children(STATS[..3].iter().copied().enumerate().map(|(index, stat)| {
                     self.stat_row(entry, stat, index, base[index], preset_label, cx)
                 }))
@@ -556,7 +562,10 @@ impl Editor {
             });
         let effects = heading_card("Audio & VFX", "settings", Section::Effects, cx)
             .when(visible(Section::Effects), |card| {
-                card.child(fields(Section::Effects, cx))
+                card.when(entry.field("FireType") == "MELEE", |card| {
+                    card.child(div().text_size(px(13.)).text_color(rgb(theme_color(MUTED)))
+                        .child("Stock bats and crowbars leave Sound set empty. Effect Group controls melee impact effects."))
+                }).child(fields(Section::Effects, cx))
             });
         let left = div()
             .flex_1()
@@ -1446,10 +1455,10 @@ mod tests {
         assert_eq!(STATS[3].at(px(140.), bounds), "6");
         assert_eq!(damage.at(px(262.), bounds), "200");
         let entry = Node::parse(
-            r#"<Item><TimeBetweenShots value="0.420000"/><ReloadTimeMP value="-1.0"/></Item>"#,
+            r#"<Item><TimeBetweenShots value="0.420000"/><ReloadTimeMP value="-1.0"/><ReloadTimeSP value="2.0"/><AnimReloadRate value="1.25"/></Item>"#,
         )
         .unwrap();
         assert_eq!(STATS[1].locate(&entry).unwrap().2.round(), 143.);
-        assert_eq!(STATS[3].locate(&entry).unwrap().2, -1.);
+        assert_eq!(STATS[3].locate(&entry), Some((3, 0, 1.25)));
     }
 }
