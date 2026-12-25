@@ -4,6 +4,8 @@
 
 Create, edit, and export weapon packs for your FiveM server.
 
+Host your exported weapon packs on [Arkser.com](https://arkser.com) and share them through its global CDN.
+
 ![Studio with a sample project and the Assets inspector](assets/studio-editor.png)
 
 ## Download
