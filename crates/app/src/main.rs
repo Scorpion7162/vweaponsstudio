@@ -1,7 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 use anyhow::{Context as _, Result, ensure};
 use gpui::*;
-use std::path::PathBuf;
+use project_tools::Stamp;
+use std::path::{Path, PathBuf};
 use vweapons_core::{
     BuildOptions, ComponentKind, ExportGuide, MetaFile, Node, WeaponPackProject, WeaponTemplate,
 };
@@ -51,29 +52,52 @@ use dialogs::DialogWorker;
 
 type DialogAction = Box<dyn FnOnce(&mut Editor) -> Result<()> + Send>;
 
+struct ProjectWrite {
+    stamp: Stamp,
+    backed_up: bool,
+}
+
+impl ProjectWrite {
+    fn save(
+        project: &WeaponPackProject,
+        folder: &Path,
+        expected: Stamp,
+        retain: usize,
+    ) -> Result<Self> {
+        let (changed, stamp) =
+            project.autosave_checked(folder, retain, || project_tools::check(folder, expected))?;
+        Ok(Self {
+            stamp: Some(stamp),
+            backed_up: changed && retain > 0,
+        })
+    }
+}
+
+enum ProjectEdit {
+    Updated(String),
+    AddedWeapon(usize),
+}
+
 enum JobResult {
     Visual(u64, visual::Visual),
-    Recovered(PathBuf, WeaponPackProject, ProjectSnapshot),
+    Recovered(PathBuf, WeaponPackProject, ProjectSnapshot, Stamp),
     Restore(ProjectSnapshot),
     Changes(String),
     DialogCompleted(DialogAction),
-    Opened(PathBuf, WeaponPackProject),
+    Opened(PathBuf, WeaponPackProject, Stamp),
     DialogCancelled,
-    Updated(ProjectSnapshot, String, bool),
-    Added(ProjectSnapshot, usize, bool),
+    Edited(ProjectSnapshot, ProjectEdit, ProjectWrite),
     Saved(
         vweapons_core::ExportSummary,
         std::collections::BTreeMap<String, String>,
         Vec<String>,
-        bool,
-        bool,
+        Option<ProjectWrite>,
     ),
     Conflict(PathBuf, ProjectSnapshot),
-    UnchangedSave,
-    CheckpointSaved(bool),
-    Exported(PathBuf, ExportGuide),
-    Textures(Vec<vweapons_core::TextureInfo>),
-    TextureBatch(String),
+    CheckpointSaved(ProjectWrite),
+    Exported(preferences::ExportProfile, ExportGuide),
+    Textures(Vec<vweapons_core::TextureInfo>, bool),
+    TextureBatch(String, bool),
     Resources(Vec<PathBuf>),
 }
 struct RecentProject {
@@ -95,7 +119,13 @@ struct WeaponDraft {
     base: BaseWeapon,
     id: String,
     files: Vec<PathBuf>,
+    finish_after_save: bool,
 }
+fn parse_reduction(value: &str) -> Option<u8> {
+    value.parse().ok().filter(|n| *n < 100)
+}
+
+#[derive(Default)]
 struct TextureState {
     texture_asset: Option<String>,
     texture_compression: vweapons_core::TextureCompression,
@@ -105,6 +135,7 @@ struct TextureState {
     texture_entries: Vec<vweapons_core::TextureInfo>,
 }
 
+#[derive(Default)]
 struct DialogState {
     settings_open: bool,
     attachment_picker: Option<(usize, usize)>,
@@ -117,6 +148,7 @@ struct DialogState {
     finished_export: Option<(PathBuf, ExportGuide)>,
 }
 
+#[derive(Default)]
 struct SelectionState {
     selected: usize,
     components: bool,
@@ -138,6 +170,7 @@ struct Editor {
     preferences: Preferences,
     preferences_dirty: bool,
     preferences_writing: bool,
+    preferences_failed: bool,
     error_notice: Option<String>,
     error_timer: Option<Task<()>>,
     navigation: workbench::input::Navigation,
@@ -225,7 +258,7 @@ impl Editor {
         })
         .detach();
     }
-    fn install(&mut self, folder: PathBuf, project: WeaponPackProject) {
+    fn install(&mut self, folder: PathBuf, project: WeaponPackProject, stamp: Stamp) {
         self.open_sections = workbench::Section::defaults();
         self.error_notice = None;
         self.status = format!("Opened {}", project.name);
@@ -243,7 +276,7 @@ impl Editor {
         self.history = Default::default();
         self.history.record(&snapshot);
         self.history.saved = Some(snapshot.clone());
-        self.stamp = project_tools::stamp(&folder);
+        self.stamp = stamp;
         self.tools.remember(&folder, &snapshot.name);
         self.project = Some((folder, snapshot));
         self.visual = None;
@@ -296,7 +329,7 @@ impl Editor {
             let mut project = WeaponPackProject::new(name.as_ref());
             project.author.clone_from(&preferences.author);
             project.save(&folder)?;
-            Ok(JobResult::Opened(folder, project))
+            history::open_project(folder)
         })
     }
 
@@ -334,6 +367,24 @@ impl Editor {
         Ok(())
     }
 
+    fn queue_project_edit(
+        &mut self,
+        status: &str,
+        edit: impl FnOnce(&mut WeaponPackProject, &Path, Stamp) -> Result<ProjectEdit> + Send + 'static,
+    ) -> Result<()> {
+        let (folder, mut project) = self.project.clone().context("Open a project first")?;
+        let expected = self.stamp;
+        let retain = self.backup_retention();
+        self.status = status.into();
+        self.job = Some(Box::new(move || {
+            let change = edit(&mut project, &folder, expected)?;
+            project_tools::check(&folder, expected)?;
+            let write = ProjectWrite::save(&project, &folder, expected, retain)?;
+            Ok(JobResult::Edited(project, change, write))
+        }));
+        Ok(())
+    }
+
     fn add_metadata(&mut self) -> Result<()> {
         ensure!(self.project.is_some(), "Open a project first");
         self.pick(
@@ -345,13 +396,7 @@ impl Editor {
                 dialog.pick_files()
             },
             |editor, files| {
-                let expected = editor.stamp;
-                let retain = editor.backup_retention();
-                let (folder, project) = editor.project.as_mut().context("Open a project first")?;
-                let mut updated = project.clone();
-                let folder = folder.clone();
-                editor.status = "Updating project…".into();
-                editor.job = Some(Box::new(move || {
+                editor.queue_project_edit("Updating project…", move |updated, _, _| {
                     for path in files {
                         if path
                             .extension()
@@ -366,12 +411,8 @@ impl Editor {
                         }
                     }
                     updated.compile()?;
-                    project_tools::check(&folder, expected)?;
-                    updated.autosave(&folder, retain)?;
-                    let message = "Metadata added".into();
-                    Ok(JobResult::Updated(updated, message, retain > 0))
-                }));
-                Ok(())
+                    Ok(ProjectEdit::Updated("Metadata added".into()))
+                })
             },
         )
     }
@@ -394,7 +435,7 @@ impl Editor {
         }
         self.preview = None;
         self.render_cache.clear();
-        self.refresh_diagnostics();
+        self.refresh_pending = true;
         self.save_pending = true;
         self.status = format!("Linked {name}");
         Ok(())
@@ -429,31 +470,21 @@ impl Editor {
                     .pick_file()
             },
             move |editor, source| {
-                let expected = editor.stamp;
-                let retain = editor.backup_retention();
-                let (folder, project) = editor.project.as_ref().context("Open a project first")?;
-                let mut updated = project.clone();
-                let folder = folder.clone();
                 editor.dialogs.component_picker = None;
-                editor.status = "Importing component…".into();
-                editor.job = Some(Box::new(move || {
-                    project_tools::check(&folder, expected)?;
-                    let model = updated.add_asset(&folder, &source)?;
-                    let texture = source.with_extension("ytd");
-                    if texture.is_file() {
-                        updated.add_asset(&folder, &texture)?;
-                    }
-                    let name = updated.link_component(index, kind, &model)?;
-                    updated.compile()?;
-                    project_tools::check(&folder, expected)?;
-                    updated.autosave(&folder, retain)?;
-                    Ok(JobResult::Updated(
-                        updated,
-                        format!("Linked {name}"),
-                        retain > 0,
-                    ))
-                }));
-                Ok(())
+                editor.queue_project_edit(
+                    "Importing component…",
+                    move |updated, folder, expected| {
+                        project_tools::check(folder, expected)?;
+                        let model = updated.add_asset(folder, &source)?;
+                        let texture = source.with_extension("ytd");
+                        if texture.is_file() {
+                            updated.add_asset(folder, &texture)?;
+                        }
+                        let name = updated.link_component(index, kind, &model)?;
+                        updated.compile()?;
+                        Ok(ProjectEdit::Updated(format!("Linked {name}")))
+                    },
+                )
             },
         )
     }
@@ -468,58 +499,42 @@ impl Editor {
                 dialog.pick_files()
             },
             |editor, files| {
-                let expected = editor.stamp;
-                let retain = editor.backup_retention();
-                let (folder, project) = editor.project.as_mut().context("Open a project first")?;
-                let mut updated = project.clone();
-                let folder = folder.clone();
-                editor.status = "Updating project…".into();
-                editor.job = Some(Box::new(move || {
-                    project_tools::check(&folder, expected)?;
-                    for path in files {
-                        updated.add_asset(&folder, &path)?;
-                    }
-                    project_tools::check(&folder, expected)?;
-                    updated.autosave(&folder, retain)?;
-                    let message = format!("{} streaming assets", updated.assets.len());
-                    Ok(JobResult::Updated(updated, message, retain > 0))
-                }));
-                Ok(())
+                editor.queue_project_edit(
+                    "Updating project…",
+                    move |updated, folder, expected| {
+                        project_tools::check(folder, expected)?;
+                        for path in files {
+                            updated.add_asset(folder, &path)?;
+                        }
+                        Ok(ProjectEdit::Updated(format!(
+                            "{} streaming assets",
+                            updated.assets.len()
+                        )))
+                    },
+                )
             },
         )
     }
 
     fn reveal_entry_asset(&mut self) -> Result<()> {
         #[cfg(any(windows, target_os = "macos"))]
-        if let Some((folder, project)) = &self.project {
-            let assets = if self.selection.components {
-                project
-                    .components
-                    .get(self.selection.selected)
-                    .map(|entry| &entry.assets)
-            } else {
-                project
-                    .weapons
-                    .get(self.selection.selected)
-                    .map(|entry| &entry.assets)
-            };
-            if let Some(path) = assets.and_then(|assets| {
-                assets
-                    .iter()
-                    .map(|asset| folder.join("assets").join(asset))
-                    .find(|path| path.is_file())
-            }) {
-                #[cfg(windows)]
-                std::process::Command::new("explorer.exe")
-                    .arg(format!("/select,{}", path.display()))
-                    .spawn()?;
-                #[cfg(target_os = "macos")]
-                std::process::Command::new("open")
-                    .arg("-R")
-                    .arg(path)
-                    .spawn()?;
-                return Ok(());
-            }
+        if let Some((folder, _)) = &self.project
+            && let Some((_, assets)) = self.selected_entry()
+            && let Some(path) = assets
+                .iter()
+                .map(|asset| folder.join("assets").join(asset))
+                .find(|path| path.is_file())
+        {
+            #[cfg(windows)]
+            std::process::Command::new("explorer.exe")
+                .arg(format!("/select,{}", path.display()))
+                .spawn()?;
+            #[cfg(target_os = "macos")]
+            std::process::Command::new("open")
+                .arg("-R")
+                .arg(path)
+                .spawn()?;
+            return Ok(());
         }
         self.open_asset_folder()
     }
@@ -529,15 +544,14 @@ impl Editor {
     }
 
     fn open_folder(folder: &std::path::Path) -> Result<()> {
-        if cfg!(target_os = "windows") {
-            std::process::Command::new("explorer.exe")
-                .arg(folder)
-                .spawn()?;
+        let command = if cfg!(windows) {
+            "explorer.exe"
         } else if cfg!(target_os = "macos") {
-            std::process::Command::new("open").arg(folder).spawn()?;
+            "open"
         } else {
-            std::process::Command::new("xdg-open").arg(folder).spawn()?;
-        }
+            "xdg-open"
+        };
+        std::process::Command::new(command).arg(folder).spawn()?;
         Ok(())
     }
 
@@ -645,12 +659,12 @@ impl Editor {
             move |editor, folder| {
                 editor.status = "Importing resource…".into();
                 editor.job = Some(Box::new(move || {
-                    let project = if replacement {
-                        WeaponPackProject::import_replacement(&source, &folder)?
+                    if replacement {
+                        WeaponPackProject::import_replacement(&source, &folder)?;
                     } else {
-                        WeaponPackProject::import(&source, &folder)?
-                    };
-                    Ok(JobResult::Opened(folder, project))
+                        WeaponPackProject::import(&source, &folder)?;
+                    }
+                    history::open_project(folder)
                 }));
                 Ok(())
             },
@@ -695,10 +709,6 @@ impl Editor {
             anyhow::bail!("Drop a project folder, FiveM resource folder, or replacement .meta");
         }
         Ok(())
-    }
-
-    fn refresh_diagnostics(&mut self) {
-        self.refresh_pending = true;
     }
 
     fn save(&mut self) -> Result<()> {
@@ -784,6 +794,12 @@ impl Editor {
         let folder = folder.clone();
         let project = project.clone();
         let options = self.export_options.clone();
+        let profile = preferences::ExportProfile {
+            path: destination.clone(),
+            zip,
+            inventory: options.ox_inventory,
+            names: options.spawn_names,
+        };
         let progress = std::sync::Arc::new(vweapons_core::ExportProgress::default());
         self.progress = Some(progress.clone());
         self.status = "Exporting resource…".into();
@@ -793,24 +809,29 @@ impl Editor {
             } else {
                 project.folder_progress(&folder, &destination, options, &progress, update)?
             };
-            Ok(JobResult::Exported(destination, guide))
+            Ok(JobResult::Exported(profile, guide))
         }));
         Ok(())
     }
 
-    fn entry(&self) -> Option<&Node> {
+    fn selected_entry(&self) -> Option<(&Node, &[String])> {
         let project = &self.project.as_ref()?.1;
+        let index = self.selection.selected;
         if self.selection.components {
             project
                 .components
-                .get(self.selection.selected)
-                .map(|entry| &entry.info)
+                .get(index)
+                .map(|e| (&e.info, e.assets.as_slice()))
         } else {
             project
                 .weapons
-                .get(self.selection.selected)
-                .map(|entry| &entry.info)
+                .get(index)
+                .map(|e| (&e.info, e.assets.as_slice()))
         }
+    }
+
+    fn entry(&self) -> Option<&Node> {
+        self.selected_entry().map(|(node, _)| node)
     }
 
     fn apply_field(&mut self, indices: &[usize], attr: Option<usize>, value: &str) -> Result<()> {
@@ -824,11 +845,15 @@ impl Editor {
         } else {
             [selected].into_iter().collect()
         };
-        history::apply_fields(project, &targets, indices, attr, value)?;
+        let mut next = project.clone();
+        let linked = history::apply_fields(&mut next, &targets, indices, attr, value)?;
+        self.dirty_entries
+            .extend(linked.into_iter().map(|i| (false, i)));
+        *project = next;
         self.dirty_entries.extend(targets);
         let top_level = indices.len() == 1;
         self.preview = None;
-        if top_level || !self.selection.weapon_filter.is_empty() {
+        if top_level || attr.is_none() || !self.selection.weapon_filter.is_empty() {
             self.render_cache.clear();
         } else {
             self.render_cache.clear_inspector();
@@ -839,16 +864,16 @@ impl Editor {
     }
 
     fn apply_preferences(&mut self, preferences: Preferences) -> Result<()> {
-        let changed = preferences.mcp_port != self.preferences.mcp_port;
-        let server = if preferences.mcp_enabled && (changed || self.mcp_server.is_none()) {
-            Some(mcp::LocalServer::start(preferences.mcp_port)?)
-        } else {
-            None
-        };
-        self.preferences_dirty = true;
-        if !preferences.mcp_enabled || changed || server.is_some() {
-            self.mcp_server = server;
+        if preferences.mcp_enabled != self.preferences.mcp_enabled
+            || preferences.mcp_port != self.preferences.mcp_port
+        {
+            self.mcp_server = if preferences.mcp_enabled {
+                Some(mcp::LocalServer::start(preferences.mcp_port)?)
+            } else {
+                None
+            };
         }
+        self.preferences_dirty = true;
         self.detected_paths = None;
         self.preferences = preferences;
         Ok(())
@@ -867,6 +892,7 @@ impl Editor {
             base: BaseWeapon::Pistol,
             id: self.preferences.prefix.clone(),
             files: Vec::new(),
+            finish_after_save: false,
         });
         self.dialogs.drawer = None;
         Ok(())
@@ -919,15 +945,21 @@ impl Editor {
     }
 
     fn finish_weapon_draft(&mut self) -> Result<()> {
+        if self.save_pending {
+            self.weapon_draft
+                .as_mut()
+                .context("Open Add Weapon first")?
+                .finish_after_save = true;
+            self.save_immediately = true;
+            return Ok(());
+        }
         let draft = self
             .weapon_draft
             .as_ref()
             .context("Open Add Weapon first")?;
-        let (folder, project) = self.project.as_ref().context("Open a project first")?;
+        let (_, project) = self.project.as_ref().context("Open a project first")?;
         let id = draft.id.trim().to_ascii_uppercase();
         project.check_weapon_id(&id, None)?;
-        let mut updated = project.clone();
-        let folder = folder.clone();
         let files = draft.files.clone();
         let archetype = draft.archetype;
         let base = draft.base;
@@ -943,55 +975,38 @@ impl Editor {
                 .then_some(stem.to_owned())
             })
             .context("Choose the main .ydr model first")?;
-        let expected = self.stamp;
-        let retain = self.backup_retention();
-        self.job = Some(Box::new(move || {
-            project_tools::check(&folder, expected)?;
+        self.queue_project_edit("Adding weapon…", move |updated, folder, expected| {
+            project_tools::check(folder, expected)?;
             let mut assets = Vec::new();
             for file in files {
-                assets.push(updated.add_asset(&folder, &file)?);
+                assets.push(updated.add_asset(folder, &file)?);
             }
             updated.add_base_weapon(&id, archetype, Some(base), &model, assets)?;
             updated.compile()?;
-            project_tools::check(&folder, expected)?;
-            updated.autosave(&folder, retain)?;
-            let index = updated.weapons.len() - 1;
-            Ok(JobResult::Added(updated, index, retain > 0))
-        }));
-        self.status = "Adding weapon…".into();
-        Ok(())
+            Ok(ProjectEdit::AddedWeapon(updated.weapons.len() - 1))
+        })
     }
 
-    fn optimise_all_ytds(&mut self) -> Result<()> {
-        ensure!(
-            !self.busy && !self.transferring,
-            "Wait for the current project operation"
-        );
-        let (folder, project) = self.project.as_ref().context("Open a project first")?;
-        let files: Vec<_> = project
-            .assets
+    fn ytd_assets(&self) -> impl Iterator<Item = &String> {
+        self.project
             .iter()
+            .flat_map(|(_, p)| &p.assets)
             .filter(|asset| {
-                std::path::Path::new(asset)
+                Path::new(asset)
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("ytd"))
             })
-            .cloned()
-            .collect();
+    }
+
+    fn optimise_all_ytds(&mut self) -> Result<()> {
+        ensure!(!self.busy, "Wait for the current project operation");
+        let (folder, project) = self.project.clone().context("Open a project first")?;
+        let files: Vec<_> = self.ytd_assets().cloned().collect();
         ensure!(!files.is_empty(), "This project has no YTD files");
-        let reduction = self
-            .textures
-            .texture_reduction
-            .parse::<u8>()
-            .ok()
-            .filter(|value| *value < 100)
+        let reduction = parse_reduction(&self.textures.texture_reduction)
             .context("Enter a reduction between 0 and 99 percent in the texture settings")?;
         let compression = self.textures.texture_compression;
         let generate_mips = self.textures.texture_batch_mips;
-        let folder = folder.clone();
-        // Texture operations only need the asset names, not the editable metadata.
-        let mut project = WeaponPackProject::new("");
-        project.assets.extend(files.iter().cloned());
         self.textures.texture_asset = None;
         self.textures.texture_entries.clear();
         self.status = format!("Optimising {} YTD files...", files.len());
@@ -1075,16 +1090,13 @@ impl Editor {
             if let Some(first) = errors.first() {
                 summary.push_str(&format!(" | {first}"));
             }
-            Ok(JobResult::TextureBatch(summary))
+            Ok(JobResult::TextureBatch(summary, updated > 0))
         }));
         Ok(())
     }
 
     fn queue_mip_generation(&mut self, asset: String, index: usize, halve: bool) -> Result<()> {
-        ensure!(
-            !self.busy && !self.transferring,
-            "Wait for the current project operation"
-        );
+        ensure!(!self.busy, "Wait for the current project operation");
         let (folder, project) = self
             .project
             .as_ref()
@@ -1094,6 +1106,7 @@ impl Editor {
         self.job = Some(Box::new(move || {
             Ok(JobResult::Textures(
                 project.generate_texture_mips(&folder, &asset, index, halve)?,
+                true,
             ))
         }));
         Ok(())
@@ -1104,11 +1117,7 @@ impl Editor {
         let (folder, project) = self.project.as_ref().context("Open a project first")?;
         let compression = self.textures.texture_compression;
         let reduction = if selection.is_some() {
-            self.textures
-                .texture_reduction
-                .parse::<u8>()
-                .ok()
-                .filter(|value| *value < 100)
+            parse_reduction(&self.textures.texture_reduction)
                 .context("Enter a reduction between 0 and 99 percent")?
         } else {
             0
@@ -1133,7 +1142,7 @@ impl Editor {
                 }
                 None => project.textures(&folder, &asset)?,
             };
-            Ok(JobResult::Textures(textures))
+            Ok(JobResult::Textures(textures, selection.is_some()))
         }));
         Ok(())
     }
@@ -1181,7 +1190,6 @@ impl Editor {
         let index = project.duplicate_weapon(self.selection.selected)?;
         self.select_entry(false, index);
         self.selection.selected_entries.clear();
-        self.preview = None;
         self.dirty_entries.insert((false, index));
         self.render_cache.clear();
         self.save_pending = true;
@@ -1242,7 +1250,7 @@ impl Editor {
         let weapon = project
             .weapons
             .iter()
-            .find(|weapon| weapon.info.field("Name") == id)
+            .find(|weapon| !weapon.patch && weapon.info.field("Name") == id)
             .context("Weapon no longer exists")?;
         let item = self
             .export_options
@@ -1373,11 +1381,7 @@ impl Editor {
         if self.dialogs.settings_open {
             return;
         }
-        if shortcut_modifier(&key.modifiers)
-            && key.key == "f"
-            && self.project.is_some()
-            && self.dialogs.menu.is_none()
-        {
+        if shortcut_modifier(&key.modifiers) && key.key == "f" && self.project.is_some() {
             self.search_input(window, cx);
             return;
         }
@@ -1397,7 +1401,7 @@ impl Editor {
             }
             "e" if shortcut_modifier(&key.modifiers) && self.project.is_some() => {
                 self.dialogs.menu = Some(Menu::Export);
-                self.refresh_diagnostics();
+                self.refresh_pending = true;
                 Ok(())
             }
             "s" if shortcut_modifier(&key.modifiers) && self.project.is_some() => self.save(),
@@ -1412,35 +1416,31 @@ impl Editor {
             return;
         }
         self.preferences_writing = true;
+        self.preferences_failed = false;
         let prefs = self.preferences.clone();
         let save = cx.background_spawn(async move { prefs.save() });
         cx.spawn(async move |this, cx| {
             let result = save.await;
             let _ = this.update(cx, |editor, cx| {
                 editor.preferences_writing = false;
+                let saved = result.is_ok();
+                editor.preferences_failed = !saved;
                 if let Err(error) = result {
                     editor.set_error(format!("Settings could not be saved: {error:#}"));
                 }
                 editor.flush_preferences(cx);
+                editor.resume_update(saved, cx);
                 cx.notify();
             });
         })
         .detach();
     }
     fn can_close(&mut self, cx: &mut Context<Self>) -> bool {
-        self.flush_preferences(cx);
-        if self.preferences_writing {
-            return false;
-        }
         if let Err(error) = self.commit_input() {
             self.report(Err(error), cx);
             return false;
         }
-        if self.weapon_draft.is_some() {
-            self.set_error("Finish or cancel the draft before closing.".into());
-            cx.notify();
-            return false;
-        }
+        self.flush_preferences(cx);
         if self.save_pending {
             self.save_immediately = true;
             self.start_job(cx);
@@ -1448,7 +1448,19 @@ impl Editor {
             cx.notify();
             return false;
         }
-        if self.busy || self.job.is_some() {
+        if self.weapon_draft.is_some() {
+            self.set_error("Finish or cancel the draft before closing.".into());
+            cx.notify();
+            return false;
+        }
+        if self.preferences_writing || self.busy || self.job.is_some() {
+            return false;
+        }
+        const DISCARD: &str =
+            "Settings could not be saved. Close again to discard unsaved settings.";
+        if self.preferences_failed && self.error_notice.as_deref() != Some(DISCARD) {
+            self.set_error(DISCARD.into());
+            cx.notify();
             return false;
         }
         if let Some((folder, _)) = &self.project {
@@ -1467,6 +1479,15 @@ impl Editor {
         } else {
             0
         }
+    }
+
+    fn checkpoint_is_current(&self) -> bool {
+        self.project
+            .as_ref()
+            .zip(self.history.checkpoint.as_ref())
+            .is_some_and(|((_, project), checkpoint)| {
+                std::sync::Arc::ptr_eq(&project.0, &checkpoint.0)
+            })
     }
 
     fn start_job(&mut self, cx: &mut Context<Self>) {
@@ -1501,18 +1522,10 @@ impl Editor {
                     });
                 }));
             }
-            let Some((_, p)) = &self.project else {
-                return;
-            };
-            if self
-                .history
-                .checkpoint
-                .as_ref()
-                .is_some_and(|old| std::sync::Arc::ptr_eq(&p.0, &old.0))
-            {
+            if self.checkpoint_is_current() {
                 return;
             }
-            self.history.checkpoint = Some(p.clone());
+            self.history.checkpoint = self.project.as_ref().map(|(_, project)| project.clone());
             self.refresh_pending = true;
         } else {
             self.autosave_timer.take();
@@ -1526,13 +1539,7 @@ impl Editor {
             let Some((folder, project)) = self.project.clone() else {
                 return;
             };
-            let compiled = save
-                && !refresh
-                && self
-                    .history
-                    .checkpoint
-                    .as_ref()
-                    .is_some_and(|old| std::sync::Arc::ptr_eq(&old.0, &project.0));
+            let compiled = save && !refresh && self.checkpoint_is_current();
             let cached = (!refresh && !delayed).then(|| self.summary.clone());
             Box::new(move || {
                 if (save || delayed)
@@ -1541,16 +1548,23 @@ impl Editor {
                 {
                     return Ok(JobResult::Conflict(path, project));
                 }
-                let changed = save && project.autosave(&folder, retain)?;
-                if save {
+                let write = if save {
+                    let write = match ProjectWrite::save(&project, &folder, expected, retain) {
+                        Ok(write) => write,
+                        Err(_) if project_tools::check(&folder, expected).is_err() => {
+                            let path = project_tools::preserve_conflict(&folder, &project)?;
+                            return Ok(JobResult::Conflict(path, project));
+                        }
+                        Err(error) => return Err(error),
+                    };
                     let _ = std::fs::remove_file(folder.join(".recovery/project.json"));
-                }
-                if !changed && !refresh {
-                    return Ok(JobResult::UnchangedSave);
-                }
-                if compiled {
-                    return Ok(JobResult::CheckpointSaved(changed && retain > 0));
-                }
+                    if compiled {
+                        return Ok(JobResult::CheckpointSaved(write));
+                    }
+                    Some(write)
+                } else {
+                    None
+                };
                 let mut diagnostics = project.validation_warnings(&folder);
                 let summary = cached
                     .map(Ok)
@@ -1560,17 +1574,11 @@ impl Editor {
                         Default::default()
                     });
                 diagnostics.extend(summary.issues.iter().cloned());
-                let files = project.compile().unwrap_or_else(|error| {
+                let files = project.preview_files().unwrap_or_else(|error| {
                     diagnostics.insert(0, format!("{error:#}"));
                     Default::default()
                 });
-                Ok(JobResult::Saved(
-                    summary,
-                    files,
-                    diagnostics,
-                    save,
-                    changed && retain > 0,
-                ))
+                Ok(JobResult::Saved(summary, files, diagnostics, write))
             }) as Job
         } else if let Some(job) = self.job.take() {
             self.transferring = true;
@@ -1615,14 +1623,28 @@ impl Editor {
         cx.spawn(async move |this, cx| {
             let result = handle.await;
             let _ = this.update(cx, |editor, cx| {
-                editor.busy = false; if result.is_err() || saving.is_some() {editor.history.checkpoint=None;}
+                editor.busy = false;
+                // Leave the timer armed after a failed checkpoint. A newer edit still needs its own checkpoint.
+                let retry_later = delayed
+                    && result.is_err()
+                    && !editor.save_immediately
+                    && editor.job.is_none()
+                    && !editor.refresh_pending
+                    && editor.checkpoint_is_current();
+                if result.is_err() || saving.is_some() || matches!(result, Ok(JobResult::Conflict(..))) {
+                    editor.history.checkpoint = None;
+                }
+                let finish_draft = saving.is_some() && editor.weapon_draft.as_mut()
+                    .is_some_and(|draft| std::mem::take(&mut draft.finish_after_save));
                 if editor.transferring {
                     editor.progress = None;
                 }
                 editor.transferring = false;
                 if let Ok(JobResult::Conflict(path, snapshot)) = &result {
-                    if editor.project.as_ref().is_some_and(|(_,current)|std::sync::Arc::ptr_eq(&current.0,&snapshot.0)){
-                        editor.save_pending=false;
+                    if editor.project.as_ref().is_some_and(|(_, current)| {
+                        std::sync::Arc::ptr_eq(&current.0, &snapshot.0)
+                    }) {
+                        editor.save_pending = false;
                         editor.autosave_timer.take();
                     }
                     editor.job = None;
@@ -1639,21 +1661,17 @@ impl Editor {
                         editor.job = None;
                         editor.progress = None;
                         editor.save_pending = true;
-                        editor.set_error(format!("Save failed. Retry with Ctrl+S. {error:#}"));
+                        editor.set_error(format!("Save failed. Retry with {SAVE_SHORTCUT}. {error:#}"));
                         cx.notify();
                         return;
                     }
                     if editor
                         .error_notice
                         .as_deref()
-                        .is_some_and(|msg| msg.starts_with("Save failed. Retry with Ctrl+S."))
+                        .is_some_and(|msg| msg.starts_with("Save failed. Retry with "))
                     {
                         editor.error_notice = None;
                     }
-                    editor.stamp = editor
-                        .project
-                        .as_ref()
-                        .and_then(|(folder, _)| project_tools::stamp(folder));
                     editor.history.saved = Some(snapshot);
                 }
                 match result {
@@ -1666,8 +1684,8 @@ impl Editor {
                         editor.visual = Some(view);
                         editor.status = "Preview ready".into();
                     }
-                    Ok(JobResult::Recovered(folder, saved, snapshot)) => {
-                        editor.install(folder, saved);
+                    Ok(JobResult::Recovered(folder, saved, snapshot, stamp)) => {
+                        editor.install(folder, saved, stamp);
                         let result = editor.pick(
                             || {
                                 let answer = rfd::MessageDialog::new()
@@ -1701,13 +1719,10 @@ impl Editor {
                         editor.dialogs.drawer = Some(Drawer::Changes(text.into()));
                         editor.preview = None;
                     }
-                    Ok(JobResult::Saved(summary, files, diagnostics, save, backed_up)) => {
+                    Ok(JobResult::Saved(summary, files, diagnostics, write)) => {
                         editor.summary = summary;
-                        if backed_up {
-                            editor.last_backup = Some(std::time::Instant::now());
-                        }
-                        if save && !editor.save_pending {
-                            editor.dirty_entries.clear();
+                        if let Some(write) = write {
+                            editor.record_write(write);
                         }
                         if !editor.selection.weapon_filter.is_empty()
                             || !editor.files.keys().eq(files.keys())
@@ -1717,72 +1732,50 @@ impl Editor {
                         editor.files = files;
                         editor.diagnostics = diagnostics;
                         editor.preview = None;
-                        if save && !editor.save_pending && editor.status.starts_with("Saving") {
-                            editor.status = "Project saved".into();
-                        }
                     }
                     Ok(JobResult::Conflict(..)) => unreachable!(),
-                    Ok(JobResult::CheckpointSaved(backed_up))=>{
-                        if backed_up {editor.last_backup=Some(std::time::Instant::now());}
-                        if !editor.save_pending {
-                            editor.dirty_entries.clear();
-                            editor.status="Project saved".into();
-                        }
-                    }
-                    Ok(JobResult::UnchangedSave) => {
-                        if !editor.save_pending {
-                            editor.dirty_entries.clear();
-                        }
-                        if editor.status.starts_with("Saving") {
-                            editor.status = "Project already up to date".into();
-                        }
-                    }
-                    Ok(JobResult::Opened(folder, project)) => editor.install(folder, project),
+                    Ok(JobResult::CheckpointSaved(write)) => editor.record_write(write),
+                    Ok(JobResult::Opened(folder, project, stamp)) => editor.install(folder, project, stamp),
                     Ok(JobResult::DialogCompleted(apply)) => {
                         if let Err(error) = apply(editor) {
                             editor.set_error(format!("{error:#}"));
                         }
                     }
                     Ok(JobResult::DialogCancelled) => {}
-                    Ok(JobResult::Added(project, index, backed_up)) => {
-                        if backed_up {
-                            editor.last_backup = Some(std::time::Instant::now());
-                        }
-                        if let Some((folder, current)) = &mut editor.project {
-                            editor.stamp = project_tools::stamp(folder);
+                    Ok(JobResult::Edited(project, change, write)) => {
+                        editor.record_write(write);
+                        if let Some((_, current)) = &mut editor.project {
                             editor.history.saved = Some(project.clone());
                             *current = project;
                             editor.render_cache.clear();
                         }
-                        editor.select_entry(false, index);
-                        editor.selection.selected_entries.clear();
-                        editor.weapon_draft = None;
                         editor.refresh_pending = true;
-                        editor.status = "Weapon added".into();
-                    }
-                    Ok(JobResult::Updated(project, message, backed_up)) => {
-                        if backed_up {
-                            editor.last_backup = Some(std::time::Instant::now());
-                        }
-                        if let Some((folder, current)) = &mut editor.project {
-                            editor.stamp = project_tools::stamp(folder);
-                            editor.history.saved = Some(project.clone());
-                            *current = project;
-                            editor.render_cache.clear();
-                        }
-                        editor.status = message;
-                        editor.refresh_pending = true;
+                        editor.status = match change {
+                            ProjectEdit::Updated(message) => message,
+                            ProjectEdit::AddedWeapon(index) => {
+                                editor.select_entry(false, index);
+                                editor.selection.selected_entries.clear();
+                                editor.weapon_draft = None;
+                                "Weapon added".into()
+                            }
+                        };
                     }
                     Ok(JobResult::Resources(candidates)) => {
                         editor.dialogs.resource_candidates = candidates;
                         editor.dialogs.menu = Some(Menu::Resources);
                         editor.status = "Choose a resource from the folders found.".into();
                     }
-                    Ok(JobResult::TextureBatch(summary)) => {
+                    Ok(JobResult::TextureBatch(summary, changed)) => {
+                        if changed && let Some(viewer) = editor.viewer() {
+                            viewer.textures_changed();
+                        }
                         editor.status = summary;
                         editor.refresh_pending = true;
                     }
-                    Ok(JobResult::Textures(textures)) => {
+                    Ok(JobResult::Textures(textures, changed)) => {
+                        if changed && let Some(viewer) = editor.viewer() {
+                            viewer.textures_changed();
+                        }
                         if editor.textures.texture_asset.is_some() {
                             editor.textures.texture_entries = textures;
                             editor.status = "Textures ready".into();
@@ -1791,21 +1784,14 @@ impl Editor {
                         }
                         editor.refresh_pending = true;
                     }
-                    Ok(JobResult::Exported(path, guide)) => {
+                    Ok(JobResult::Exported(profile, guide)) => {
+                        let path = profile.path.clone();
                         editor.status = format!("Exported {}", path.display());
                         let profiles = &mut editor.preferences.profiles;
                         profiles.retain(|p| p.path != path);
-                        profiles.insert(
-                            0,
-                            preferences::ExportProfile {
-                                zip: path.is_file(),
-                                path: path.clone(),
-                                inventory: editor.export_options.ox_inventory,
-                                names: editor.export_options.spawn_names,
-                            },
-                        );
+                        profiles.insert(0, profile);
                         profiles.truncate(5);
-                        editor.preferences_dirty=true;
+                        editor.preferences_dirty = true;
                         editor.dialogs.finished_export = Some((path, guide));
                         editor.dialogs.menu = Some(Menu::ExportFinished);
                     }
@@ -1816,12 +1802,30 @@ impl Editor {
                         }
                     }
                 }
-                editor.start_job(cx);
+                if finish_draft && let Err(error) = editor.finish_weapon_draft() {
+                    editor.set_error(format!("{error:#}"));
+                }
+                if !retry_later {
+                    editor.start_job(cx);
+                }
                 cx.notify();
             });
         })
         .detach();
     }
+    fn record_write(&mut self, write: ProjectWrite) {
+        self.stamp = write.stamp;
+        if write.backed_up {
+            self.last_backup = Some(std::time::Instant::now());
+        }
+        if !self.save_pending {
+            self.dirty_entries.clear();
+            if self.status.starts_with("Saving") {
+                self.status = "Project saved".into();
+            }
+        }
+    }
+
     fn set_error(&mut self, message: String) {
         diagnostics::log_error(&message);
         self.status.clone_from(&message);
@@ -1843,6 +1847,12 @@ impl Editor {
         cx.notify();
     }
 }
+
+const SAVE_SHORTCUT: &str = if cfg!(target_os = "macos") {
+    "Cmd+S"
+} else {
+    "Ctrl+S"
+};
 
 fn shortcut_modifier(modifiers: &Modifiers) -> bool {
     if cfg!(target_os = "macos") {
@@ -1873,7 +1883,7 @@ fn fields(
     label: &str,
     out: &mut Vec<(Vec<usize>, Option<usize>, String, String)>,
 ) {
-    if path.is_empty() || !node.children.is_empty() {
+    if !node.children.is_empty() {
         for (index, child) in node.children.iter().enumerate() {
             let segment = if child.tag == "Item" && !child.field("Name").is_empty() {
                 child.field("Name")
@@ -1904,13 +1914,10 @@ fn fields(
 }
 
 fn main() -> Result<()> {
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|a| a == "--render-worker")
-    {
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if args.first().is_some_and(|arg| arg == "--render-worker") {
         return vweapons_renderer::serve();
     }
-    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     #[cfg(windows)]
     if args
         .first()
@@ -1946,10 +1953,7 @@ fn main() -> Result<()> {
         println!("Exported {}", output.display());
         return Ok(());
     }
-    {
-        diagnostics::record_startup_panic();
-        // GPUI initializes DirectWrite. The full diagnostic is available via --check-windows.
-    }
+    diagnostics::record_startup_panic();
     launch(startup)
 }
 
@@ -1975,7 +1979,6 @@ fn launch(startup: Option<PathBuf>) -> Result<()> {
                 ..Default::default()
             },
             move |window, cx| {
-                window.set_window_title("vWeapons Studio");
                 let editor = cx.new(|cx| {
                     let focus = cx.focus_handle();
                     window.focus(&focus, cx);
@@ -1997,37 +2000,16 @@ fn launch(startup: Option<PathBuf>) -> Result<()> {
                         preferences: prefs,
                         preferences_dirty: false,
                         preferences_writing: false,
+                        preferences_failed: false,
                         input: None,
                         error_notice: None,
                         error_timer: None,
                         navigation: Default::default(),
-                        selection: SelectionState {
-                            selected: 0,
-                            components: false,
-                            selected_entries: Default::default(),
-                            weapon_filter: String::new(),
-                            weapon_scroll: UniformListScrollHandle::new(),
-                            collapsed_weapons: [false; 2],
-                            collapsed_weapon_nodes: Default::default(),
-                        },
-                        dialogs: DialogState {
-                            settings_open: false,
-                            attachment_picker: None,
-                            component_picker: None,
-                            organise_menu: None,
-                            entry_menu: None,
-                            menu: None,
-                            drawer: None,
-                            resource_candidates: Vec::new(),
-                            finished_export: None,
-                        },
+                        selection: Default::default(),
+                        dialogs: Default::default(),
                         textures: TextureState {
-                            texture_asset: None,
-                            texture_compression: Default::default(),
-                            texture_batch_mips: false,
                             texture_reduction: "50".into(),
-                            batch_options_open: false,
-                            texture_entries: Vec::new(),
+                            ..Default::default()
                         },
                         #[cfg(windows)]
                         picker: Default::default(),
@@ -2105,4 +2087,33 @@ fn launch(startup: Option<PathBuf>) -> Result<()> {
         cx.activate(true);
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ProjectWrite, WeaponPackProject, project_tools};
+    use anyhow::Result;
+
+    #[test]
+    fn unchanged_project_does_not_consume_a_backup() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path();
+        let mut project = WeaponPackProject::new("First");
+        project.save(path)?;
+        let original = project_tools::stamp(path);
+        let unchanged = ProjectWrite::save(&project, path, original, 2)?;
+        assert!(!unchanged.backed_up);
+        assert_eq!(unchanged.stamp, original);
+        assert!(!path.join(".backups").exists());
+        project.name = "Second".into();
+        let saved = ProjectWrite::save(&project, path, unchanged.stamp, 2)?;
+        assert!(saved.backed_up);
+        assert_eq!(saved.stamp, project_tools::stamp(path));
+        assert_eq!(
+            WeaponPackProject::load_manifest(&path.join(".backups/project-1.json"))?.name,
+            "First"
+        );
+        assert!(ProjectWrite::save(&project, path, original, 0).is_err());
+        Ok(())
+    }
 }

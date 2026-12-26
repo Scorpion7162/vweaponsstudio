@@ -1,20 +1,37 @@
 use super::*;
+
+fn settings_card(title: &'static str) -> Div {
+    card().flex().flex_col().gap_3().child(heading(title))
+}
+
+fn matching_sections(query: &str) -> [bool; 4] {
+    let query = query.to_ascii_lowercase();
+    [
+        "appearance theme carbon dark pitch black light accent orange blue green violet \
+         density: compact comfortable",
+        "external tools & paths codewalker fxserver resources default projects folder \
+         browse… detected not found no path selected",
+        "mcp & automation local server: on off enabled but unavailable · click to disable \
+         port copy claude code codex cli config autosave delay (seconds) minimum time \
+         between backups to retain",
+        "weapon defaults manifest author id prefix textures auto-pair matching .ytd: on off",
+    ]
+    .map(|terms| query.split_whitespace().all(|q| terms.contains(q)))
+}
+
+fn mcp_toggle_label(enabled: bool, running: bool) -> &'static str {
+    match (enabled, running) {
+        (false, _) => "Local MCP server: Off",
+        (true, true) => "Local MCP server: On",
+        (true, false) => "Local MCP server: Enabled but unavailable · Click to disable",
+    }
+}
+
 impl Editor {
     pub(in crate::workbench) fn settings_page(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
         let prefs = &self.preferences;
-        let query = self.tools.settings.trim().to_lowercase();
-        let sections = [
-            "appearance theme accent compact dark light black",
-            "external tools paths codewalker fxserver projects server",
-            "mcp automation port autosave backup",
-            "weapon defaults prefix author textures",
-        ]
-        .map(|terms| query.split_whitespace().all(|q| terms.contains(q)));
-        let appearance = card()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(heading("APPEARANCE"))
+        let sections = matching_sections(&self.tools.settings);
+        let appearance = settings_card("APPEARANCE")
             .child(
                 div().flex().flex_wrap().gap_2().children(
                     [
@@ -113,34 +130,22 @@ impl Editor {
             result
         });
         let [codewalker, fxserver, projects] = detected.get().cloned().unwrap_or_default();
-        let paths = card()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(heading("EXTERNAL TOOLS & PATHS"))
+        let paths = settings_card("EXTERNAL TOOLS & PATHS")
             .when(cfg!(windows), |section| {
                 section.child(self.path_row("CodeWalker", codewalker, 0, cx))
             })
             .child(self.path_row("FXServer resources", fxserver, 1, cx))
             .child(self.path_row("Default projects folder", projects, 2, cx));
-        let automation = card()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(heading("MCP & AUTOMATION"))
+        let automation = settings_card("MCP & AUTOMATION")
             .child(
                 button(
                     "mcp-toggle",
                     "code",
-                    if self.mcp_server.is_some() {
-                        "Local MCP server: On"
-                    } else {
-                        "Local MCP server: Off"
-                    },
+                    mcp_toggle_label(prefs.mcp_enabled, self.mcp_server.is_some()),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     let mut next = this.preferences.clone();
-                    next.mcp_enabled = this.mcp_server.is_none();
+                    next.mcp_enabled = !next.mcp_enabled;
                     let result = this.apply_preferences(next);
                     this.report(result, cx);
                 })),
@@ -170,11 +175,7 @@ impl Editor {
                 cx,
             ))
             .child(self.settings_field("Backups to retain", Field::Backups, cx));
-        let defaults = card()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(heading("WEAPON DEFAULTS"))
+        let defaults = settings_card("WEAPON DEFAULTS")
             .child(self.settings_field("Manifest author", Field::Author, cx))
             .child(self.settings_field("Weapon ID prefix", Field::Prefix, cx))
             .child(
@@ -265,8 +266,6 @@ impl Editor {
                     240.,
                     None,
                 )
-                .bg(rgb(theme_color(INPUT)))
-                .border_1()
                 .border_color(rgb(theme_color(LINE)))
                 .text_size(px(12.)),
             )
@@ -333,5 +332,42 @@ impl Editor {
                     this.report(result, cx);
                 },
             )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{matching_sections, mcp_toggle_label};
+
+    #[test]
+    fn search_matches_visible_labels_within_one_section() {
+        for (query, section) in [
+            ("  CaRbOn   Dark ", 0),
+            ("Density: Comfortable", 0),
+            ("Pitch Black", 0),
+            ("FXServer resources", 1),
+            ("Default projects folder", 1),
+            ("Copy Codex CLI config", 2),
+            ("Claude Code", 2),
+            ("Minimum time between backups (seconds)", 2),
+            ("Manifest author", 3),
+            ("Auto-pair matching .ytd", 3),
+        ] {
+            let mut expected = [false; 4];
+            expected[section] = true;
+            assert_eq!(matching_sections(query), expected, "{query}");
+        }
+        assert_eq!(matching_sections("   "), [true; 4]);
+        assert_eq!(matching_sections("Carbon Codex"), [false; 4]);
+    }
+
+    #[test]
+    fn enabled_mcp_without_a_listener_is_distinct_from_off_and_running() {
+        assert_eq!(mcp_toggle_label(false, false), "Local MCP server: Off");
+        assert_eq!(mcp_toggle_label(true, true), "Local MCP server: On");
+        let unavailable = mcp_toggle_label(true, false);
+        assert!(unavailable.contains("unavailable"));
+        assert!(unavailable.contains("disable"));
+        assert_eq!(matching_sections(unavailable), [false, false, true, false]);
     }
 }

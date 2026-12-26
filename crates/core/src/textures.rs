@@ -155,6 +155,33 @@ impl TextureResize {
 }
 
 impl Resource {
+    fn graphics_end(&self, texture: &Texture) -> usize {
+        self.textures
+            .iter()
+            .filter(|other| other.graphics > texture.graphics)
+            .map(|other| self.system + other.graphics)
+            .fold(self.data.len(), usize::min)
+    }
+
+    fn ensure_exclusive_storage(&self, texture: &Texture, bytes: usize) -> Result<()> {
+        let start = texture.graphics;
+        ensure!(
+            self.system + start + bytes <= self.data.len(),
+            "Texture pixels extend past the graphics block"
+        );
+        // Even a resize that only rewrites the top level must reject shared mip chains.
+        let end = start + bytes.max(texture.storage_len());
+        ensure!(
+            !self.textures.iter().any(|other| {
+                other.info.index != texture.info.index
+                    && other.graphics < end
+                    && (other.graphics >= start || other.graphics + other.storage_len() > start)
+            }),
+            "This texture shares pixel storage with another texture"
+        );
+        Ok(())
+    }
+
     // Only relocate known, disjoint BC surfaces. Preserve unfamiliar layouts byte for byte.
     fn compact_dictionary(&mut self) -> Result<()> {
         if u32::from_le_bytes(read(&self.header, 4)?) != 13 || self.textures.is_empty() {
@@ -315,20 +342,7 @@ impl Resource {
             }
             capacity = cursor - start;
         }
-        ensure!(
-            start + capacity <= self.data.len()
-                && !self.textures.iter().any(|other| {
-                    if other.info.index == index || other.graphics >= t.graphics + capacity {
-                        return false;
-                    }
-                    let top = other.stride * other.info.height as usize;
-                    let length: usize = (0..other.info.levels.max(1))
-                        .map(|level| top >> (2 * level))
-                        .sum();
-                    other.graphics >= t.graphics || other.graphics + length > t.graphics
-                }),
-            "Incomplete or shared texture storage"
-        );
+        self.ensure_exclusive_storage(t, capacity)?;
         let stride = if let Some(codec) = target {
             let len = codec.compressed_size(w, h);
             ensure!(len <= capacity, "Choose a smaller size to fit this format");
@@ -387,7 +401,25 @@ struct Texture {
     offset: usize,
     graphics: usize,
     stride: usize,
-    block: Option<usize>,
+    depth: u16,
+}
+
+impl Texture {
+    fn storage_len(&self) -> usize {
+        let codec = block_format(&self.info.format);
+        let width_shifts = self.info.width.max(1).ilog2() as u8;
+        (0..self.info.levels.max(1))
+            .map(|level| {
+                let (w, h) = self.info.size_at(level);
+                let (w, h) = (usize::from(w), usize::from(h));
+                let pitched = (self.stride >> level.min(width_shifts)).max(1) * h;
+                // BC mip tails still occupy whole 4x4 blocks, even below four texels.
+                let slice =
+                    codec.map_or(pitched, |format| pitched.max(format.compressed_size(w, h)));
+                slice * usize::from((self.depth >> level).max(1))
+            })
+            .sum()
+    }
 }
 
 pub(crate) struct Resource {
@@ -405,7 +437,7 @@ fn read<const N: usize>(bytes: &[u8], offset: usize) -> Result<[u8; N]> {
 }
 
 impl Resource {
-    pub(crate) fn load(path: &Path) -> Result<Self> {
+    fn open(path: &Path) -> Result<(impl Read, [u8; 16], usize, usize, bool)> {
         let mut input = BufReader::new(fs::File::open(path)?);
         let mut header = [0; 16];
         input.read_exact(&mut header)?;
@@ -419,15 +451,19 @@ impl Resource {
         );
         let system = ydr::page_size(u32::from_le_bytes(read(&header, 8)?)) as usize;
         let graphics = ydr::page_size(u32::from_le_bytes(read(&header, 12)?)) as usize;
-        let size = system + graphics;
         ensure!(
-            system >= 64 && size <= 256 * 1024 * 1024,
+            system >= 64 && system + graphics <= 256 * 1024 * 1024,
             "Invalid or oversized texture resource"
         );
+        let decoder = DeflateDecoder::new(input);
+        Ok((decoder, header, system, graphics, drawable))
+    }
+
+    pub(crate) fn load(path: &Path) -> Result<Self> {
+        let (decoder, header, system, graphics, drawable) = Self::open(path)?;
+        let size = system + graphics;
         let mut data = Vec::with_capacity(size);
-        DeflateDecoder::new(input)
-            .take(size as u64 + 1)
-            .read_to_end(&mut data)?;
+        decoder.take(size as u64 + 1).read_to_end(&mut data)?;
         ensure!(data.len() == size, "Unexpected resource size");
         Self::from_data(header, data, system, graphics, drawable)
     }
@@ -440,26 +476,8 @@ impl Resource {
             .collect())
     }
     pub(crate) fn read_maps(path: &Path, mut wanted: impl FnMut(&str) -> bool) -> Result<Self> {
-        let mut input = BufReader::new(fs::File::open(path)?);
-        let mut header = [0; 16];
-        input.read_exact(&mut header)?;
-        let version = u32::from_le_bytes(read(&header, 4)?);
-        let drawable = path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("ydr"));
-        ensure!(
-            &header[..4] == b"RSC7" && version == if drawable { 165 } else { 13 },
-            "Texture optimisation currently supports GTA V Legacy YDR and YTD files"
-        );
-        let system = ydr::page_size(u32::from_le_bytes(read(&header, 8)?)) as usize;
-        let graphics = ydr::page_size(u32::from_le_bytes(read(&header, 12)?)) as usize;
-        let size = system + graphics;
-        ensure!(
-            system >= 64 && size <= 256 * 1024 * 1024,
-            "Invalid or oversized texture resource"
-        );
+        let (mut decoder, header, system, graphics, drawable) = Self::open(path)?;
         let mut data = vec![0; system];
-        let mut decoder = DeflateDecoder::new(input);
         decoder.read_exact(&mut data)?;
         let mut resource = Self::from_data(header, data, system, graphics, drawable)?;
         // Deflate is sequential. Stop after the last requested mip chain.
@@ -515,7 +533,7 @@ impl Resource {
             let height = u16::from_le_bytes(read(metadata, offset + 0x52)?);
             let depth = u16::from_le_bytes(read(metadata, offset + 0x54)?);
             let stride = u16::from_le_bytes(read(metadata, offset + 0x56)?) as usize;
-            let format = read::<4>(metadata, offset + 0x58)?;
+            let format = String::from_utf8_lossy(&read::<4>(metadata, offset + 0x58)?).into_owned();
             let levels = read::<1>(metadata, offset + 0x5d)?[0];
             ensure!(levels <= 16, "Invalid mip count");
             let pointer = u64::from_le_bytes(read(metadata, offset + 0x70)?);
@@ -524,18 +542,11 @@ impl Resource {
                 .filter(|offset| *offset < graphics as u64)
                 .context("Invalid texture graphics pointer")?
                 as usize;
-            let block = match &format {
-                b"DXT1" | b"ATI1" => Some(8),
-                b"DXT3" | b"DXT5" | b"ATI2" => Some(16),
-                _ => None,
-            };
-            let can_reduce = depth == 1
-                && levels > 1
-                && width >= 16
-                && height >= 16
+            let valid_layout = depth == 1
                 && width.is_power_of_two()
                 && height.is_power_of_two()
-                && block.is_some_and(|bytes| stride == width as usize * bytes / 16);
+                && block_format(&format)
+                    .is_some_and(|codec| stride == width as usize * codec.block_size() / 16);
             textures.push(Texture {
                 info: TextureInfo {
                     index,
@@ -543,21 +554,15 @@ impl Resource {
                     width,
                     height,
                     levels,
-                    can_reduce,
-                    format: String::from_utf8_lossy(&format).into_owned(),
-                    can_generate_mips: depth == 1
-                        && levels > 0
-                        && width >= 8
-                        && height >= 8
-                        && width.is_power_of_two()
-                        && height.is_power_of_two()
-                        && block.is_some_and(|bytes| stride == width as usize * bytes / 16),
-                    can_convert: depth == 1 && matches!(&format, b"DXT1" | b"DXT3" | b"DXT5"),
+                    can_reduce: valid_layout && levels > 1 && width.min(height) >= 16,
+                    can_generate_mips: valid_layout && levels > 0 && width.min(height) >= 8,
+                    can_convert: depth == 1 && matches!(format.as_str(), "DXT1" | "DXT3" | "DXT5"),
+                    format,
                 },
                 offset,
                 graphics: graphics_offset,
                 stride,
-                block,
+                depth,
             });
         }
         Ok(Self {
@@ -582,10 +587,7 @@ impl Resource {
             .get(index)
             .context("Texture no longer exists")?;
         let info = &texture.info;
-        ensure!(
-            info.can_generate_mips && info.levels <= 16,
-            "Unsupported mipmap layout"
-        );
+        ensure!(info.can_generate_mips, "Unsupported mipmap layout");
         let format = block_format(&info.format).context("Unsupported texture compression")?;
         let (width, height) = (usize::from(info.width), usize::from(info.height));
         ensure!(
@@ -600,27 +602,11 @@ impl Resource {
         let top_size = texture.stride * height;
         let old_size: usize = (0..info.levels).map(|level| top_size >> (2 * level)).sum();
         let start = self.system + texture.graphics;
-        ensure!(
-            start + old_size <= self.data.len(),
-            "Invalid texture pixel bounds"
-        );
-        ensure!(
-            !self.textures.iter().any(|other| {
-                other.info.index != index
-                    && (texture.graphics..texture.graphics + old_size).contains(&other.graphics)
-            }),
-            "This texture shares pixel storage with another texture"
-        );
+        self.ensure_exclusive_storage(texture, old_size)?;
 
         let standalone = u32::from_le_bytes(read(&self.header, 4)?) == 13;
-        let next_start = self
-            .textures
-            .iter()
-            .filter(|other| other.graphics > texture.graphics)
-            .map(|other| self.system + other.graphics)
-            .min()
-            .unwrap_or(self.data.len());
         let capacity = if standalone {
+            let next_start = self.graphics_end(texture);
             old_size
                 + self.data[start + old_size..next_start]
                     .iter()
@@ -699,12 +685,7 @@ impl Resource {
             .context("Texture no longer exists")?;
         use texpresso::Format;
         let info = &texture.info;
-        let source = match info.format.as_str() {
-            "DXT1" => Some(Format::Bc1),
-            "DXT3" => Some(Format::Bc2),
-            "DXT5" => Some(Format::Bc3),
-            _ => None,
-        };
+        let source = block_format(&info.format);
         ensure!(reduction < 100, "Reduction must be below 100 percent");
         let target = match compression {
             TextureCompression::Keep => source,
@@ -720,10 +701,7 @@ impl Resource {
         if info.levels == 1
             && info.can_generate_mips
             && (reduction > 0 || (extend && convert))
-            && let Some(codec) = match compression {
-                TextureCompression::Keep => block_format(&info.format),
-                _ => target,
-            }
+            && let Some(codec) = target
         {
             let desired = width.max(height) * (100 - reduction as usize) / 100;
             while width.max(height) >> skip > desired && width.min(height) >> skip >= 16 {
@@ -732,21 +710,7 @@ impl Resource {
             if skip > 0 || convert {
                 let start = self.system + texture.graphics;
                 let capacity = texture.stride * height;
-                ensure!(
-                    start + capacity <= self.data.len()
-                        && !self.textures.iter().any(|other| {
-                            other.info.index != index
-                                && other.graphics < texture.graphics + capacity
-                                && other.graphics
-                                    + (0..other.info.levels.max(1))
-                                        .map(|l| {
-                                            (other.stride * other.info.height as usize) >> (2 * l)
-                                        })
-                                        .sum::<usize>()
-                                    > texture.graphics
-                        }),
-                    "Incomplete or shared texture storage"
-                );
+                self.ensure_exclusive_storage(texture, capacity)?;
                 let mut rgba = self.decode(index, usize::MAX)?.pixels;
                 let (mut w, mut h) = (width, height);
                 for _ in 0..skip {
@@ -816,13 +780,12 @@ impl Resource {
         if skip == 0 && !convert {
             return Ok(false);
         }
-        let block = texture.block.context("Unsupported texture format")?;
+        let from = source.context("Unsupported texture format")?;
         ensure!(
             info.levels > 0
-                && info.levels <= 16
                 && width > 0
                 && height > 0
-                && texture.stride == width * block / 16,
+                && texture.stride == width * from.block_size() / 16,
             "Invalid texture layout"
         );
         let mip_lengths: Vec<_> = (0..info.levels)
@@ -831,22 +794,13 @@ impl Resource {
         let total: usize = mip_lengths.iter().sum();
         let start = self.system + texture.graphics;
         let end = start + total;
-        ensure!(
-            end <= self.data.len(),
-            "Texture pixels extend past the graphics block"
-        );
-        ensure!(
-            !self.textures.iter().any(|other| other.info.index != index
-                && (texture.graphics..texture.graphics + total).contains(&other.graphics)),
-            "This texture shares pixel storage with another texture"
-        );
+        self.ensure_exclusive_storage(texture, total)?;
 
         let new_width = width >> skip;
         let new_height = height >> skip;
         let mut new_stride = texture.stride >> skip;
         let mut pixels_start = start + mip_lengths[..skip as usize].iter().sum::<usize>();
         if convert {
-            let from = source.context("Unsupported source compression")?;
             let to = target.context("Unsupported destination compression")?;
             new_stride = new_width * to.block_size() / 16;
             let output_len: usize = (0..info.levels - skip)
@@ -1126,14 +1080,7 @@ impl Resource {
             return None;
         }
         let mut start = self.system + t.graphics;
-        let end = self
-            .textures
-            .iter()
-            .filter(|other| other.graphics > t.graphics)
-            .map(|other| self.system + other.graphics)
-            .min()
-            .unwrap_or(self.data.len())
-            .min(self.data.len());
+        let end = self.graphics_end(t);
         for level in 0..info.levels {
             if w.min(h) < 4 {
                 break;
@@ -1186,14 +1133,7 @@ impl Resource {
             && let Some(codec) = block_format(&info.format)
         {
             let mut start = self.system + texture.graphics;
-            let end = self
-                .textures
-                .iter()
-                .filter(|t| t.graphics > texture.graphics)
-                .map(|t| self.system + t.graphics)
-                .min()
-                .unwrap_or(self.data.len())
-                .min(self.data.len());
+            let end = self.graphics_end(texture);
             for _ in 1..info.levels {
                 start = start
                     .checked_add(codec.compressed_size(w, h))
@@ -1392,7 +1332,7 @@ mod tests {
                 offset: 0,
                 graphics: 0,
                 stride: 512,
-                block: Some(8),
+                depth: 1,
             }],
         };
         resource.data[0x54] = 1;
@@ -1426,7 +1366,7 @@ mod tests {
             graphics: 65536,
             info: r.textures[0].info.clone(),
             stride: 64,
-            block: Some(8),
+            depth: 1,
         });
         for pos in [0, 0x100] {
             r.data[pos + 0x50..pos + 0x58].copy_from_slice(&[128, 0, 128, 0, 1, 0, 64, 0]);
@@ -1623,7 +1563,6 @@ mod tests {
     }
 }
 
-#[cfg(test)]
 #[test]
 #[ignore = "requires VWS_TEST_STREAM containing legacy dictionaries"]
 fn decode_stream_dictionaries() -> Result<()> {

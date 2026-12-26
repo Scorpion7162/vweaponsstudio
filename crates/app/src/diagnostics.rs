@@ -64,15 +64,20 @@ pub fn record_startup_panic() {
         let line = panic.location().map_or(0, |location| location.line());
         let _ = std::fs::write(
             startup_log_path().with_file_name("last-panic.json"),
-            redacted_report(line),
+            redacted_report(line).to_string(),
         );
         default(panic);
     }));
 }
 
 // Never include panic text, paths, project data, backtraces or machine identifiers.
-fn redacted_report(line: u32) -> String {
-    serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"line":line}).to_string()
+fn redacted_report(line: u32) -> serde_json::Value {
+    serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "line": line,
+    })
 }
 impl super::Editor {
     pub fn crash_report(&mut self) -> anyhow::Result<()> {
@@ -86,10 +91,8 @@ impl super::Editor {
             .and_then(|n| u32::try_from(n).ok())
             .context("Missing location")?;
         let report = redacted_report(line);
-        ensure!(
-            data == serde_json::from_str::<serde_json::Value>(&report)?,
-            "No matching report for this build"
-        );
+        ensure!(data == report, "No matching report for this build");
+        let report = report.to_string();
         let url = std::env::var("VWS_CRASH_ENDPOINT").ok().filter(|u| {
             u.starts_with("https://")
                 && !u.contains(['@', '?', '#', '{', '}', '[', ']'])
@@ -134,42 +137,75 @@ impl super::Editor {
         )
     }
 }
-fn send_report(url: &str, report: &str) -> anyhow::Result<()> {
+fn report_command(url: &str, report: &str) -> std::process::Command {
     #[cfg(windows)]
     let mut curl = super::updates::system("curl.exe");
     #[cfg(not(windows))]
     let mut curl = std::process::Command::new("/usr/bin/curl");
-    let result = curl
-        .args([
-            "-q",
-            "--silent",
-            "--fail",
-            "--globoff",
-            "--proto",
-            "=https",
-            "--max-time",
-            "10",
-            "--header",
-            "Content-Type: application/json",
-            "--data-binary",
-            report,
-            "--url",
-            url,
-        ])
-        .stdout(std::process::Stdio::null())
-        .status()?;
-    anyhow::ensure!(result.success(), "Report submission failed");
+    // Consent covers one endpoint. Discard its response body and read only curl's status.
+    curl.args([
+        "-q",
+        "--silent",
+        "--fail",
+        "--no-location",
+        "--globoff",
+        "--proto",
+        "=https",
+        "--max-time",
+        "10",
+        "--output",
+        if cfg!(windows) { "NUL" } else { "/dev/null" },
+        "--write-out",
+        "%{http_code}",
+        "--header",
+        "Content-Type: application/json",
+        "--data-binary",
+        report,
+        "--url",
+        url,
+    ]);
+    curl
+}
+fn check_report_response(success: bool, status: &[u8]) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        success && matches!(status, [b'2', b'0'..=b'9', b'0'..=b'9']),
+        "Report submission failed"
+    );
     Ok(())
 }
-#[cfg(test)]
+fn send_report(url: &str, report: &str) -> anyhow::Result<()> {
+    let result = report_command(url, report).output()?;
+    check_report_response(result.status.success(), &result.stdout)
+}
+#[test]
+fn upload_requires_success_at_the_consented_endpoint() {
+    let url = "https://example.invalid/reports";
+    let cmd = report_command(url, "{}");
+    let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+    assert_eq!(args[0], "-q");
+    assert!(args.contains(&"--no-location"));
+    assert!(args.ends_with(&["--url", url]));
+    assert!(
+        args.windows(2)
+            .any(|pair| pair == ["--write-out", "%{http_code}"])
+    );
+    for code in [b"200", b"204", b"299"] {
+        assert!(check_report_response(true, code).is_ok());
+    }
+    for code in [
+        b"000", b"199", b"300", b"302", b"307", b"400", b"503", b"2xx",
+    ] {
+        assert!(check_report_response(true, code).is_err());
+    }
+    assert!(check_report_response(false, b"200").is_err());
+    assert!(check_report_response(true, b"").is_err());
+}
 #[test]
 fn crash_record_only_contains_allowlisted_fields() {
-    let data: serde_json::Value = serde_json::from_str(&redacted_report(102)).unwrap();
-    assert_eq!(data["line"], 102);
+    let data = redacted_report(102);
     assert_eq!(data.as_object().unwrap().len(), 4);
-    assert!(
-        ["line", "version", "os", "arch"]
-            .iter()
-            .all(|key| data.get(key).is_some())
-    );
+    assert_eq!(data["line"], 102);
+    assert_eq!(data["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(data["os"], std::env::consts::OS);
+    assert_eq!(data["arch"], std::env::consts::ARCH);
 }

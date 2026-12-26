@@ -1,7 +1,7 @@
 struct Globals {
     view: mat4x4f, light: mat4x4f,
     eye: vec4f, sun: vec4f, tint: vec4f, modes: vec4f, environment: array<vec4f,9>,
-    bounds: vec4f, bones: array<vec4f,3072>,
+    bounds: vec4f, pick: vec4f, bones: array<vec4f,3072>,
 }
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var depth: texture_depth_2d;
@@ -27,6 +27,7 @@ struct Out {
     @location(1) normal: vec3f,
     @location(2) uv: vec2f,
     @location(3) light_pos: vec4f,
+    @location(4) @interpolate(flat) part: u32,
 }
 struct Vertex {
     @location(0) pos:vec3f, @location(1) normal:vec3f, @location(2) uv:vec2f,
@@ -51,9 +52,16 @@ fn transform(v:Vertex)->Out {
         p=(vec3f(dot(x,source),dot(y,source),dot(z,source))/total-g.bounds.xyz)/g.bounds.w;
         n=unit(vec3f(dot(x.xyz,n),dot(y.xyz,n),dot(z.xyz,n)));
     }
-    return Out(g.view*vec4f(p,1),p,n,v.uv,g.light*vec4f(p,1));
+    return Out(g.view*vec4f(p,1),p,n,v.uv,g.light*vec4f(p,1),0u);
 }
 @vertex fn vs(v:Vertex)->Out { return transform(v); }
+@vertex fn pick_vs(v:Vertex,@builtin(instance_index) part:u32)->Out {
+    var i=transform(v);
+    // Center a single pixel at the pointer, retaining the original texture derivatives.
+    i.clip=vec4f((i.clip.xy-g.pick.xy*i.clip.w)*g.pick.zw,i.clip.zw);
+    i.part=part;
+    return i;
+}
 @vertex fn shadow(v:Vertex)->Out {
     var result=transform(v);
     result.clip=result.light_pos;
@@ -63,7 +71,12 @@ fn transform(v:Vertex)->Out {
     if textureSample(albedo,linear,i.uv).a < 0.5 && mat.flags.x != 0.0 {discard;}
 }
 fn unit(v:vec3f)->vec3f{return v*inverseSqrt(max(dot(v,v),1e-16));}
-@fragment fn fs(i:Out)->@location(0) vec4f{
+@fragment fn fs(i:Out)->@location(0) vec4f{ return shade(i); }
+@fragment fn pick_fs(i:Out)->@location(0) u32{
+    if shade(i).a==0.0 {discard;}
+    return i.part;
+}
+fn shade(i:Out)->vec4f{
     if g.modes.w>0.0 {return vec4f(0.25,0.8,1.0,1.0);}
     let base=textureSample(albedo,linear,i.uv);
     let map=textureSample(bump,linear,i.uv).xyz;

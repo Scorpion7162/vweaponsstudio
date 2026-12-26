@@ -11,12 +11,12 @@ struct Preset {
     spawn_names: bool,
     ox_inventory: bool,
 }
-fn report(
-    folder: &Path,
-    p: &WeaponPackProject,
-    others: &[PathBuf],
-    inventory: bool,
-) -> Result<String> {
+
+pub(super) fn project_path(folder: &Path) -> PathBuf {
+    folder.canonicalize().unwrap_or_else(|_| folder.to_owned())
+}
+
+fn report(folder: &Path, p: &WeaponPackProject, others: &[PathBuf], inventory: bool) -> String {
     let mut lines = vec![format!("Resource · {}", p.name)];
     lines.extend(p.validation_warnings(folder));
     match p.compile() {
@@ -41,7 +41,8 @@ fn report(
             .collect::<std::collections::BTreeSet<_>>()
     };
     let current = ids(p);
-    for other in others.iter().filter(|path| *path != folder) {
+    let mut seen = std::collections::BTreeSet::from([project_path(folder)]);
+    for other in others.iter().filter(|path| seen.insert(project_path(path))) {
         match WeaponPackProject::load(other) {
             Ok(other) => {
                 for id in current.intersection(&ids(&other)) {
@@ -67,7 +68,7 @@ fn report(
     for (len, name) in sizes {
         lines.push(format!("{len} B · {name}"));
     }
-    Ok(lines.join("\n"))
+    lines.join("\n")
 }
 fn relocate(folder: &Path, source: &Path, p: &WeaponPackProject) -> Result<usize> {
     let assets = folder.join("assets");
@@ -77,6 +78,9 @@ fn relocate(folder: &Path, source: &Path, p: &WeaponPackProject) -> Result<usize
         let src = source.join(name);
         if dest.try_exists()? || !src.is_file() {
             continue;
+        }
+        if count == 0 {
+            fs::create_dir_all(&assets)?;
         }
         let mut tmp = tempfile::NamedTempFile::new_in(&assets)?;
         std::io::copy(&mut fs::File::open(src)?, &mut tmp)?;
@@ -134,7 +138,7 @@ impl Editor {
             .collect::<Vec<_>>();
         let inventory = self.export_options.ox_inventory;
         self.job = Some(Box::new(move || {
-            Ok(JobResult::Changes(report(&folder, &p, &others, inventory)?))
+            Ok(JobResult::Changes(report(&folder, &p, &others, inventory)))
         }));
         Ok(())
     }
@@ -220,19 +224,23 @@ mod tests {
     #[test]
     fn resource_report_checks_other_tabs() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let mut p = WeaponPackProject::new("First");
-        p.add_base_weapon(
-            "WEAPON_TEST",
-            vweapons_core::Archetype::Pistol,
-            None,
-            "test",
-            vec![],
-        )?;
+        let make = |name: &str, unique: &str| -> Result<WeaponPackProject> {
+            let mut p = WeaponPackProject::new(name);
+            for id in ["WEAPON_TEST", unique] {
+                p.add_preset_weapon(id, vweapons_core::Archetype::Pistol, "test", vec![])?;
+            }
+            Ok(p)
+        };
+        let p = make("First", "WEAPON_A")?;
+        p.save(dir.path())?;
         let other = dir.path().join("second");
-        p.save(&other)?;
-        let text = report(dir.path(), &p, &[other], true)?;
+        make("Second", "WEAPON_B")?.save(&other)?;
+        let current_alias = other.join("..");
+        let other_alias = other.join("assets").join("..");
+        let text = report(dir.path(), &p, &[current_alias, other_alias, other], true);
+        assert_eq!(text.matches("Duplicate ·").count(), 1);
         assert!(
-            text.contains("Duplicate · WEAPON_TEST")
+            text.contains("Duplicate · WEAPON_TEST in Second")
                 && text.contains("ox_inventory")
                 && text.contains("GTA V target present")
         );
@@ -245,21 +253,31 @@ mod tests {
         let mut p = WeaponPackProject::new("Example");
         p.assets.insert("example.ytd".into());
         p.save(dir)?;
-        assert!(report(dir, &p, &[], true)?.contains("Missing · example.ytd"));
+        fs::remove_dir(dir.join("assets"))?;
+        assert!(report(dir, &p, &[], true).contains("Missing · example.ytd"));
         fs::write(dir.join("example.ytd"), b"one")?;
         assert_eq!(relocate(dir, dir, &p)?, 1);
         fs::write(dir.join("example.ytd"), b"two")?;
         assert_eq!(relocate(dir, dir, &p)?, 0);
         assert_eq!(fs::read(dir.join("assets/example.ytd"))?, b"one");
-        assert!(report(dir, &p, &[], false)?.contains("3 B · example.ytd"));
+        assert!(report(dir, &p, &[], false).contains("3 B · example.ytd"));
         Ok(())
     }
 }
 
-pub type Stamp = Option<(std::time::SystemTime, u64)>;
+pub type Stamp = Option<[u8; 32]>;
 pub fn stamp(folder: &Path) -> Stamp {
-    let m = folder.join("project.json").metadata().ok()?;
-    Some((m.modified().ok()?, m.len()))
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let file = fs::File::open(folder.join("project.json")).ok()?;
+    let info = file.metadata().ok()?;
+    if !info.is_file() || info.len() > 256 * 1024 * 1024 {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    let read = std::io::copy(&mut file.take(info.len() + 1), &mut hash).ok()?;
+    (read == info.len()).then(|| hash.finalize().into())
 }
 // A stale delayed checkpoint must never become the next recovery candidate.
 pub fn protect_checkpoint(
@@ -276,7 +294,7 @@ pub fn protect_checkpoint(
     }
     Ok(None)
 }
-fn preserve_conflict(folder: &Path, p: &WeaponPackProject) -> Result<PathBuf> {
+pub(super) fn preserve_conflict(folder: &Path, p: &WeaponPackProject) -> Result<PathBuf> {
     let dir = folder.join(".backups");
     fs::create_dir_all(&dir)?;
     let mut file = tempfile::Builder::new()
@@ -289,7 +307,7 @@ fn preserve_conflict(folder: &Path, p: &WeaponPackProject) -> Result<PathBuf> {
 }
 pub fn check(folder: &Path, expected: Stamp) -> Result<()> {
     ensure!(
-        stamp(folder) == expected,
+        expected.is_some() && stamp(folder) == expected,
         "Project changed outside Studio. Save a named snapshot to preserve your edits before reopening."
     );
     Ok(())
@@ -300,11 +318,19 @@ mod conflicts {
     fn delayed_conflict_preserves_both_versions_and_existing_recovery() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
         let path = tmp.path();
-        let original = super::WeaponPackProject::new("First");
+        let original = super::WeaponPackProject::new("before");
         original.save(path)?;
+        let file = path.join("project.json");
+        let before = file.metadata()?;
         let stamp = super::stamp(path);
         assert!(super::protect_checkpoint(path, stamp, &original, true)?.is_none());
-        super::WeaponPackProject::new("External edit").save(path)?;
+        super::WeaponPackProject::new("remote").save(path)?;
+        std::fs::File::options()
+            .write(true)
+            .open(&file)?
+            .set_modified(before.modified()?)?;
+        assert_eq!(file.metadata()?.modified()?, before.modified()?);
+        assert_eq!(file.metadata()?.len(), before.len());
         let local = super::WeaponPackProject::new("Local edit");
         for delayed in [true, false] {
             let backup = super::protect_checkpoint(path, stamp, &local, delayed)?.unwrap();
@@ -312,10 +338,10 @@ mod conflicts {
                 super::WeaponPackProject::load_manifest(&backup)?.name,
                 "Local edit"
             );
-            assert_eq!(super::WeaponPackProject::load(path)?.name, "External edit");
+            assert_eq!(super::WeaponPackProject::load(path)?.name, "remote");
             assert_eq!(
                 super::WeaponPackProject::load(&path.join(".recovery"))?.name,
-                "First"
+                "before"
             );
         }
         Ok(())
@@ -336,8 +362,12 @@ mod conflicts {
             "Edits"
         );
         assert_eq!(std::fs::read(&file)?, b"two entries");
-        std::fs::remove_file(file)?;
+        std::fs::remove_file(&file)?;
         assert!(super::check(path, stamp).is_err());
+        assert!(super::check(path, None).is_err());
+        std::fs::create_dir(&file)?;
+        assert_eq!(super::stamp(path), None);
+        assert!(super::check(path, None).is_err());
         Ok(())
     }
 }

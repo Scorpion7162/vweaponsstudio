@@ -98,7 +98,6 @@ impl WeaponTemplate {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WeaponPackProject {
     version: u32,
-    #[serde(default)]
     source_layout: Option<Vec<resource::SourceLayout>>,
     pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -156,6 +155,7 @@ impl WeaponPackProject {
         for asset in &project.assets {
             asset_name(asset)?;
         }
+        project.validate_source_layout()?;
         project.complete_reference_metadata();
         Ok(project)
     }
@@ -165,6 +165,29 @@ impl WeaponPackProject {
     }
 
     pub fn autosave(&self, folder: &Path, retain: usize) -> Result<bool> {
+        self.write_manifest(folder, retain, || Ok(()), None)
+    }
+
+    /// Verify the current manifest before accepting an unchanged save or committing a replacement.
+    /// Returns whether the manifest changed and the SHA-256 digest of its serialized bytes.
+    pub fn autosave_checked(
+        &self,
+        folder: &Path,
+        retain: usize,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<(bool, [u8; 32])> {
+        let mut digest = [0; 32];
+        let changed = self.write_manifest(folder, retain, check, Some(&mut digest))?;
+        Ok((changed, digest))
+    }
+
+    fn write_manifest(
+        &self,
+        folder: &Path,
+        retain: usize,
+        check: impl Fn() -> Result<()>,
+        digest: Option<&mut [u8; 32]>,
+    ) -> Result<bool> {
         fs::create_dir_all(folder.join("assets"))?;
         let manifest = folder.join("project.json");
         let mut current = fs::File::open(&manifest).ok();
@@ -179,6 +202,10 @@ impl WeaponPackProject {
             bytes.len() as u64 <= DOCUMENT_LIMIT,
             "Project exceeds the 256 MiB document limit"
         );
+        if let Some(digest) = digest {
+            use sha2::{Digest, Sha256};
+            *digest = Sha256::digest(&bytes).into();
+        }
         // Each XML node adds an object and usually an array in JSON. serde_json
         // can write deeper structures than it can read. Only round-trip unusually
         // deep trees, before rotating backups or replacing the good manifest.
@@ -205,12 +232,14 @@ impl WeaponPackProject {
                 current.read_exact(existing).is_ok() && existing == chunk
             });
             if unchanged {
+                check()?;
                 Self::ensure_launcher(folder);
                 return Ok(false);
             }
         }
         drop(current);
         if retain > 0 && manifest.is_file() {
+            check()?;
             let backups = folder.join(".backups");
             fs::create_dir_all(&backups)?;
             let meta = fs::symlink_metadata(&manifest)?;
@@ -236,6 +265,7 @@ impl WeaponPackProject {
                 let staged = staged.into_temp_path();
                 let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
                 let (dst, src, old) = (wide(&manifest), wide(&staged), wide(&latest));
+                check()?;
                 // SAFETY: all three paths are NUL-terminated and live throughout this call.
                 if unsafe {
                     windows_sys::Win32::Storage::FileSystem::ReplaceFileW(
@@ -264,7 +294,7 @@ impl WeaponPackProject {
             backup.as_file().sync_all()?;
             backup.persist(latest)?;
         }
-        atomic_write(&manifest, &bytes)?;
+        atomic_write(&manifest, &bytes, check)?;
         Self::ensure_launcher(folder);
         Ok(true)
     }
@@ -361,10 +391,8 @@ fn same_file_contents(first: &Path, second: &Path) -> Result<bool> {
 
 pub(crate) fn asset_name(name: &str) -> Result<()> {
     ensure!(
-        name.is_ascii()
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_.-+".contains(&b))
+        name.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-+".contains(&b))
             && !name.starts_with('.')
             && matches!(
                 name.rsplit_once('.')
@@ -377,11 +405,18 @@ pub(crate) fn asset_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+fn parent_or_current(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+fn atomic_write(path: &Path, bytes: &[u8], check: impl FnOnce() -> Result<()>) -> Result<()> {
     let mut staged =
         tempfile::NamedTempFile::new_in(path.parent().context("Missing parent directory")?)?;
     staged.write_all(bytes)?;
     staged.as_file().sync_all()?;
+    check()?;
     staged.persist(path)?;
     Ok(())
 }
@@ -400,10 +435,6 @@ pub fn remember_project(file: &Path, folder: &Path, limit: usize) -> Result<()> 
     recent.retain(|entry| entry != &folder);
     recent.insert(0, folder);
     recent.truncate(limit);
-    fs::create_dir_all(
-        file.parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new(".")),
-    )?;
-    atomic_write(file, &serde_json::to_vec_pretty(&recent)?)
+    fs::create_dir_all(parent_or_current(file))?;
+    atomic_write(file, &serde_json::to_vec_pretty(&recent)?, || Ok(()))
 }

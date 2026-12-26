@@ -1,4 +1,4 @@
-use gpui::{AssetSource, SharedString, Styled, Svg, px, rgb, svg};
+use gpui::{AssetSource, SharedString};
 use std::borrow::Cow;
 
 pub struct Icons;
@@ -62,12 +62,4 @@ impl AssetSource for Icons {
     fn list(&self, _: &str) -> gpui::Result<Vec<SharedString>> {
         Ok(PATHS.iter().map(|(name, _)| (*name).into()).collect())
     }
-}
-
-pub fn icon(name: &'static str) -> Svg {
-    svg()
-        .path(name)
-        .size(px(14.))
-        .flex_shrink_0()
-        .text_color(rgb(0x9cabbc))
 }

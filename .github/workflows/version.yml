@@ -5,6 +5,7 @@ on:
     branches: [master]
     paths:
       - 'crates/**'
+      - 'compat/**'
       - 'assets/**'
       - 'installer/**'
       - 'scripts/package.ps1'
@@ -33,22 +34,37 @@ jobs:
       - name: Bump patch version and tag
         id: bump
         run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git fetch origin master --tags
-          head=$(git rev-parse origin/master)
-          if [ "$head" != "$GITHUB_SHA" ]; then
-            echo "A newer commit is already on master"
-            exit 0
-          fi
-          tag=$(git tag --points-at HEAD --list 'v[0-9]*' | head -n 1)
-          if [ -z "$tag" ]; then
+          while true; do
+            head=$(git rev-parse origin/master)
+            if ! git merge-base --is-ancestor "$GITHUB_SHA" "$head"; then
+              echo "The triggering commit is no longer on master"
+              exit 0
+            fi
+            # Another queued run may have released this push along with a newer one.
+            tags=$(git tag --contains "$GITHUB_SHA" --merged "$head" --list 'v[0-9]*')
+            if tag=$(grep -Em1 '^v[0-9]+\.[0-9]+\.[0-9]+$' <<< "$tags"); then
+              if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$head" == "$GITHUB_SHA" ]]; then
+                echo "tag=$tag" >> "$GITHUB_OUTPUT"
+              fi
+              exit 0
+            fi
+            # A docs-only push won't start a replacement run. Include it in this release.
+            git checkout --detach "$head"
             tag=$(python3 .github/bump-version.py)
-            git config user.name 'github-actions[bot]'
-            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
             git add Cargo.toml Cargo.lock
             git commit -m "Release $tag"
             git tag -a "$tag" -m "vWeapons Studio $tag"
-            git push --atomic origin HEAD:refs/heads/master "refs/tags/$tag"
-          fi
+            if git push --atomic origin HEAD:refs/heads/master "refs/tags/$tag"; then
+              break
+            fi
+            # Discard only our unpublished local tag. Retry only if master advanced.
+            git tag -d "$tag"
+            git fetch origin master --tags
+            if [ "$(git rev-parse origin/master)" = "$head" ]; then exit 1; fi
+          done
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
       - name: Start tagged builds
         if: steps.bump.outputs.tag != ''

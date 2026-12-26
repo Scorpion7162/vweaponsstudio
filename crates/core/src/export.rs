@@ -12,6 +12,8 @@ use std::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
 };
 
+const MARKER: &str = ".vws-export.json";
+
 #[derive(Default)]
 pub struct ExportProgress {
     cancel: AtomicBool,
@@ -78,14 +80,25 @@ impl WeaponPackProject {
     pub fn export_summary(&self, folder: &Path) -> Result<ExportSummary> {
         let mut result = ExportSummary::default();
         let mut groups = BTreeMap::<u64, Vec<&str>>::new();
-        for name in &self.assets {
-            asset_name(name)?;
-            let path = folder.join("assets").join(name);
-            match fs::metadata(path) {
-                Ok(meta) if meta.is_file() => {
-                    result.bytes = result.bytes.saturating_add(meta.len());
+        let assets = folder.join("assets");
+        let sizes: Result<Vec<_>> = self
+            .assets
+            .par_iter()
+            .map(|name| {
+                asset_name(name)?;
+                let size = fs::metadata(assets.join(name))
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .map(|m| m.len());
+                Ok((name, size))
+            })
+            .collect();
+        for (name, size) in sizes? {
+            match size {
+                Some(size) => {
+                    result.bytes = result.bytes.saturating_add(size);
                     result.files += 1;
-                    groups.entry(meta.len()).or_default().push(name);
+                    groups.entry(size).or_default().push(name);
                 }
                 _ => result.issues.push(format!("Missing asset {name}")),
             }
@@ -94,7 +107,7 @@ impl WeaponPackProject {
         for names in groups.values().filter(|v| v.len() > 1) {
             let hashed: Result<Vec<(&str, [u8; 32])>> = names
                 .par_iter()
-                .map(|&name| Ok((name, progress.hash(&folder.join("assets").join(name))?)))
+                .map(|&name| Ok((name, progress.hash(&assets.join(name))?)))
                 .collect();
             let mut seen = BTreeMap::new();
             for (name, hash) in hashed? {
@@ -117,17 +130,13 @@ impl WeaponPackProject {
         update: bool,
     ) -> Result<ExportGuide> {
         let name = export_resource_name(dest, false)?;
-        let parent = dest
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
+        let parent = crate::parent_or_current(dest);
         ensure!(
             update || !dest.try_exists()?,
             "Destination exists. Use Update for a previously exported folder"
         );
         let (files, guide) = self.export_files(name, false, &options)?;
         progress.begin(files.len() + self.assets.len());
-        let marker = ".vws-export.json";
         let mut previous = BTreeMap::<String, [u8; 32]>::new();
         if update {
             previous = inspect_managed(dest, progress, false)?;
@@ -167,11 +176,9 @@ impl WeaponPackProject {
                 let src = &folder.join("assets").join(asset);
                 let digest = {
                     let dest_path = dest.join(&key);
-                    let same_size = previous.contains_key(&key)
+                    if let Some(old) = previous.get(&key)
                         && fs::metadata(src).ok().map(|m| m.len())
-                            == fs::metadata(&dest_path).ok().map(|m| m.len());
-                    if same_size
-                        && let Some(old) = previous.get(&key)
+                            == fs::metadata(&dest_path).ok().map(|m| m.len())
                         && progress.hash(src)? == *old
                         && fs::hard_link(&dest_path, &path).is_ok()
                     {
@@ -198,7 +205,7 @@ impl WeaponPackProject {
             progress.check()?;
             return Ok(guide);
         }
-        fs::write(stage.path().join(marker), serde_json::to_vec(&record)?)?;
+        fs::write(stage.path().join(MARKER), serde_json::to_vec(&record)?)?;
         progress.check()?;
         if update {
             publish_revision(folder, parent, stage.path(), dest, &previous, progress)?;
@@ -213,12 +220,11 @@ fn verify_managed(dest: &Path, progress: &ExportProgress) -> Result<BTreeMap<Str
     inspect_managed(dest, progress, true)
 }
 fn inspect_managed(dest: &Path, progress: &ExportProgress, verify: bool) -> Result<Record> {
-    let marker = ".vws-export.json";
     ensure!(
         dest.is_dir() && !dest.is_symlink(),
         "Choose a managed export folder"
     );
-    let record = dest.join(marker);
+    let record = dest.join(MARKER);
     ensure!(!record.is_symlink(), "Invalid export record");
     let previous: BTreeMap<String, [u8; 32]> = serde_json::from_slice(
         &crate::read_document(&record)
@@ -258,7 +264,7 @@ fn inspect_managed(dest: &Path, progress: &ExportProgress, verify: bool) -> Resu
             entry.file_type().is_file(),
             "Unsupported resource entry {key}"
         );
-        if key != marker {
+        if key != MARKER {
             let expected_hash = previous.get(&key).with_context(|| {
                 format!("External changes in {key}. Export a new folder to preserve them")
             })?;
@@ -292,7 +298,6 @@ fn copy_managed(
     archive: Option<&Path>,
     progress: &ExportProgress,
 ) -> Result<()> {
-    let marker = ".vws-export.json";
     let mut pending = Vec::with_capacity(expected.len());
     let mut saw_marker = false;
     for item in walkdir::WalkDir::new(from).min_depth(1) {
@@ -306,7 +311,7 @@ fn copy_managed(
         } else {
             ensure!(item.file_type().is_file(), "Unsupported resource entry");
             let key = rel.to_string_lossy().replace('\\', "/");
-            if key == marker {
+            if key == MARKER {
                 progress.copy(fs::File::open(item.path())?, fs::File::create_new(&dest)?)?;
                 let copied_record: Record = serde_json::from_slice(&crate::read_document(&dest)?)?;
                 ensure!(&copied_record == expected, "Export changed while copying");
@@ -317,9 +322,8 @@ fn copy_managed(
         }
     }
     // Create directories and validate the complete entry count before copying.
-    let copied = pending.len();
     ensure!(
-        saw_marker && copied == expected.len(),
+        saw_marker && pending.len() == expected.len(),
         "Export changed while copying"
     );
     pending.par_iter().try_for_each(|(key, rel, dest)| {
@@ -385,7 +389,7 @@ fn publish_revision(
             let path = entry.path();
             (entry.file_type().ok()?.is_dir()
                 && entry.file_name().to_str()?.starts_with("revision-")
-                && path.join("resource/.vws-export.json").is_file())
+                && path.join("resource").join(MARKER).is_file())
             .then_some((entry.metadata().ok()?.modified().ok()?, path))
         })
         .collect::<Vec<_>>();
@@ -422,7 +426,7 @@ pub fn rollback_export(folder: &Path, dest: &Path, progress: &ExportProgress) ->
         let e = entry?;
         if e.file_type()?.is_dir()
             && e.file_name().to_string_lossy().starts_with("revision-")
-            && e.path().join("resource/.vws-export.json").is_file()
+            && e.path().join("resource").join(MARKER).is_file()
         {
             sources.push((e.metadata()?.modified()?, e.path().join("resource")));
         }

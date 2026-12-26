@@ -39,7 +39,12 @@ jobs:
           app='dist/vWeapons Studio.app'
           mkdir -p "$app/Contents/MacOS"
           cp target/release/vweapons-studio "$app/Contents/MacOS/"
-          version=$(target/release/vweapons-studio --version | awk '{print $NF}')
+          version=$(cargo +stable metadata --locked --no-deps --format-version 1 |
+            python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "vweapons-app"))')
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Release tag must match workspace version v$version"
+            exit 1
+          fi
           test "$(lipo -archs "$app/Contents/MacOS/vweapons-studio")" = "$ARCH"
           cat > "$app/Contents/Info.plist" <<EOF
           <?xml version="1.0" encoding="UTF-8"?>

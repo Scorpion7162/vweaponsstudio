@@ -1,11 +1,16 @@
 //! Runs in an isolated process so GPUI owns its event loop and all settings are temporary.
 #[path = "../../core/tests/common/mod.rs"]
 mod common;
-use super::{Drawer, Editor, Menu, history, launch};
+use super::{
+    Drawer, Editor, Menu, Preferences, history, launch, preferences::Theme,
+    workbench::input::Target,
+};
 use anyhow::{Context as _, Result, ensure};
-use gpui::Context;
+use gpui::{Context, EntityInputHandler};
 use std::{fs, path::Path, process::Command, time::Duration};
 use vweapons_core::{Archetype, WeaponPackProject};
+
+const CTRL_S_DAMAGE: &str = "23";
 
 #[test]
 #[ignore = "requires an interactive Windows session"]
@@ -216,13 +221,14 @@ pub(super) fn drive(handle: gpui::AnyWindowHandle, cx: &mut Context<Editor>) {
         let mut input_stage = 0;
         let mut pane_click = None;
         let mut slider_sent = std::time::Instant::now();
+        let after_dialogs = 31 + 6 * dialog_cycles();
         loop {
             cx.background_executor()
                 .timer(Duration::from_millis(150))
                 .await;
             if settle > 0
                 && stage != last_pause
-                && (stage == 37 || stage == 31 + 6 * dialog_cycles())
+                && (stage == 37 || stage == after_dialogs)
                 && this.update(cx, |e, _| !e.busy).unwrap()
             {
                 last_pause = stage;
@@ -371,16 +377,21 @@ pub(super) fn drive(handle: gpui::AnyWindowHandle, cx: &mut Context<Editor>) {
                             }
                         }
                         let keys: &[&str] = match input_stage {
-                            0 => &["ctrl-f"],
+                            0 | 6 => &["ctrl-f"],
                             1 => &["a", "b", "c", "left", "shift-left", "x"],
                             2 => &["ctrl-z", "ctrl-y", "ctrl-a"],
                             3 | 5 | 8 | 9 | 11..=14 => &[],
                             4 => &["z"],
-                            6 => &["ctrl-f"],
                             _ => &["escape"],
                         };
-                        for key in keys {
+                        for &key in keys {
                             window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+                            if key == "ctrl-z" {
+                                this.update(cx, |e, _| {
+                                    assert_eq!(e.selection.weapon_filter, "abc")
+                                })
+                                .unwrap();
+                            }
                         }
                     })
                     .unwrap();
@@ -418,11 +429,12 @@ pub(super) fn drive(handle: gpui::AnyWindowHandle, cx: &mut Context<Editor>) {
                 input_stage += 1;
                 continue;
             }
-            if stage == 30 && (15..=17).contains(&input_stage) {
+            if stage == 30 && (15..=18).contains(&input_stage) {
                 let keys: &[&str] = match input_stage {
                     15 => &["ctrl-a", "x", "tab"],
                     16 => &["ctrl-a", "2", "2", "tab"],
-                    _ => &["shift-tab"],
+                    17 => &["shift-tab"],
+                    _ => &["ctrl-a", "2", "3", "ctrl-s"],
                 };
                 handle
                     .update(cx, |_, window, cx| {
@@ -431,42 +443,35 @@ pub(super) fn drive(handle: gpui::AnyWindowHandle, cx: &mut Context<Editor>) {
                         }
                     })
                     .unwrap();
-                this.update(cx, |e, _| {
-                    let s = e.input.as_ref().expect("Tab should keep a field focused");
-                    if input_stage == 15 {
-                        assert!(s.error.is_some() && e.error_notice.is_some());
-                    } else {
-                        assert!(s.error.is_none() && e.error_notice.is_none());
-                    }
-                    let n = e
-                        .entry()
-                        .unwrap()
-                        .children
-                        .iter()
-                        .position(|n| n.tag == "Damage")
-                        .unwrap();
-                    assert_eq!(
-                        s.target == super::workbench::input::Target::Stat(n, 0, false),
-                        input_stage != 16
-                    );
-                })
-                .unwrap();
-                input_stage += 1;
-                continue;
-            }
-            if stage == 30 && input_stage == 18 {
-                handle
-                    .update(cx, |_, window, cx| {
-                        for key in ["ctrl-a", "2", "2", "ctrl-s"] {
-                            window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+                if input_stage < 18 {
+                    this.update(cx, |e, _| {
+                        let s = e.input.as_ref().expect("Tab should keep a field focused");
+                        assert_eq!(s.error.is_some(), input_stage == 15);
+                        assert_eq!(e.error_notice.is_some(), input_stage == 15);
+                        let (target, value) = damage_field(e).unwrap();
+                        assert_eq!(s.target == target, input_stage != 16);
+                        if input_stage == 15 {
+                            assert!(e.history.available(true), "Invalid Damage erased redo");
+                        } else {
+                            assert_eq!(value, "22");
+                            assert!(e.save_pending && e.autosave_timer.is_some());
                         }
                     })
                     .unwrap();
+                }
                 input_stage += 1;
                 continue;
             }
+            let mut edit = None;
             this.update(cx, |e, cx| {
-                if e.busy || (stage == 0 && e.save_pending) || e.viewer().is_some_and(|v| v.pending)
+                if stage == after_dialogs + 3 && e.error_notice.is_some() && e.busy {
+                    eprintln!("Failed checkpoint immediately retried");
+                    std::process::exit(1);
+                }
+                if e.busy
+                    || (stage == 0 && e.save_pending)
+                    || (stage == 19 && (e.preferences_dirty || e.preferences_writing))
+                    || e.viewer().is_some_and(|v| v.pending)
                 {
                     return;
                 }
@@ -513,9 +518,17 @@ pub(super) fn drive(handle: gpui::AnyWindowHandle, cx: &mut Context<Editor>) {
                     cx.notify();
                     return;
                 }
-                if let Err(err) = step(e, &root, stage) {
-                    eprintln!("Stage {stage}: {err:#} ({})", e.status);
-                    std::process::exit(1);
+                let result = if stage >= after_dialogs {
+                    save_step(e, &root, stage - after_dialogs)
+                } else {
+                    step(e, &root, stage).map(|()| None)
+                };
+                match result {
+                    Ok(next) => edit = next,
+                    Err(err) => {
+                        eprintln!("Stage {stage}: {err:#} ({})", e.status);
+                        std::process::exit(1);
+                    }
                 }
                 if stage == 21 {
                     for i in 0..60 {
@@ -524,23 +537,142 @@ pub(super) fn drive(handle: gpui::AnyWindowHandle, cx: &mut Context<Editor>) {
                     }
                 }
                 stage += 1;
-                e.start_job(cx);
+                // A shortcut must schedule its own save before the next step observes it.
+                if edit.is_none() {
+                    e.start_job(cx);
+                }
                 cx.notify();
             })
             .unwrap();
+            if let Some((value, key)) = edit {
+                handle
+                    .update(cx, |_, window, cx| {
+                        this.update(cx, |e, cx| {
+                            e.replace_text_in_range(None, value, window, cx);
+                        })
+                        .unwrap();
+                        window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+                    })
+                    .unwrap();
+            }
         }
     })
     .detach();
 }
 
+fn damage_field(e: &Editor) -> Result<(Target, &str)> {
+    let (index, node) = e
+        .entry()
+        .context("No selected weapon")?
+        .children
+        .iter()
+        .enumerate()
+        .find(|(_, n)| n.tag == "Damage")
+        .context("Missing Damage")?;
+    let value = node.attr("value").context("Missing Damage value")?;
+    Ok((Target::Stat(index, 0, false), value))
+}
+
+fn begin_damage(e: &mut Editor) -> Result<()> {
+    let (target, value) = damage_field(e)?;
+    e.begin_input(target, value.to_owned());
+    Ok(())
+}
+
+// Run after the final reopen so the extra edits cannot change the dialog fixtures.
+// A returned (value, shortcut) replaces the selected Damage text through GPUI.
+fn save_step(
+    e: &mut Editor,
+    root: &Path,
+    i: usize,
+) -> Result<Option<(&'static str, &'static str)>> {
+    let folder = root.join("project");
+    let recovery = folder.join(".recovery");
+    let disk = WeaponPackProject::load(&folder)?;
+    let damage = |p: &WeaponPackProject, value: &str| {
+        p.weapons[0]
+            .info
+            .child("Damage")
+            .and_then(|n| n.attr("value"))
+            == Some(value)
+    };
+    let edit = match i {
+        0 => {
+            ensure!(
+                e.status.starts_with("Opened")
+                    && e.project
+                        .as_ref()
+                        .is_some_and(|(_, p)| p.weapons.len() == 2)
+                    && disk.weapons.len() == 2
+                    && damage(&disk, CTRL_S_DAMAGE)
+            );
+            e.preferences.autosave_seconds = 30;
+            e.preferences.backup_seconds = 60;
+            ("33", "ctrl-f")
+        }
+        1 => {
+            ensure!(e.input.as_ref().is_some_and(|s| s.target == Target::Filter));
+            let checkpoint = WeaponPackProject::load(&recovery)?;
+            ensure!(e.save_pending && e.autosave_timer.is_some());
+            ensure!(damage(&disk, CTRL_S_DAMAGE) && damage(&checkpoint, "33"));
+            ensure!(e.files == checkpoint.preview_files()?);
+            e.commit_input()?;
+            (CTRL_S_DAMAGE, "ctrl-s")
+        }
+        2 => {
+            // Restoring the exact bytes on disk must still replace the checkpoint's XML.
+            ensure!(
+                !e.save_pending
+                    && damage(&disk, CTRL_S_DAMAGE)
+                    && e.files == disk.preview_files()?
+            );
+            ensure!(e.last_backup.is_none() && !recovery.join("project.json").exists());
+            fs::rename(&recovery, root.join("old-recovery"))?;
+            fs::write(&recovery, "not a directory")?;
+            ("44", "enter")
+        }
+        3 => {
+            ensure!(e.error_notice.is_some() && e.save_pending && e.autosave_timer.is_some());
+            ensure!(damage(&disk, CTRL_S_DAMAGE));
+            fs::remove_file(&recovery)?;
+            e.dismiss_error();
+            e.save()?;
+            return Ok(None);
+        }
+        4 => {
+            ensure!(!e.save_pending && damage(&disk, "44"));
+            let backup = WeaponPackProject::load_manifest(&folder.join(".backups/project-1.json"))?;
+            ensure!(damage(&backup, CTRL_S_DAMAGE));
+            ("55", "ctrl-,")
+        }
+        5 => {
+            ensure!(e.dialogs.settings_open && e.save_pending && e.autosave_timer.is_some());
+            ensure!(damage(&disk, "44"));
+            ensure!(damage(&WeaponPackProject::load(&recovery)?, "55"));
+            e.dismiss_layer();
+            e.start_weapon_draft()?;
+            e.weapon_draft.as_mut().unwrap().id = "WEAPON_QA_DRAFT".into();
+            e.add_draft_files(vec![folder.join("assets/sample.ydr")])?;
+            e.finish_weapon_draft()?;
+            return Ok(None);
+        }
+        6 => {
+            ensure!(!e.save_pending && e.weapon_draft.is_none() && damage(&disk, "55"));
+            ensure!(
+                disk.weapons.len() == 3 && disk.weapons[2].info.field("Name") == "WEAPON_QA_DRAFT"
+            );
+            fs::write(root.join("passed"), "ok")?;
+            std::process::exit(0);
+        }
+        _ => unreachable!(),
+    };
+    begin_damage(e)?;
+    Ok(Some(edit))
+}
+
 fn step(e: &mut Editor, root: &Path, i: usize) -> Result<()> {
-    let count = e
-        .project
-        .as_ref()
-        .context("Session did not reopen")?
-        .1
-        .weapons
-        .len();
+    let (_, project) = e.project.as_ref().context("Session did not reopen")?;
+    let count = project.weapons.len();
     match i {
         0 => {
             ensure!(count == 1);
@@ -617,9 +749,21 @@ fn step(e: &mut Editor, root: &Path, i: usize) -> Result<()> {
         15 => {
             e.export_options.spawn_names = true;
             e.run_export(root.join("managed"), false, true)?;
+            e.export_options.spawn_names = false;
+            e.export_options.ox_inventory = true;
         }
         16 => {
             ensure!(root.join("managed/spawn-names.txt").exists());
+            ensure!(!root.join("managed/ox-weapons.lua").exists());
+            let profile = e
+                .preferences
+                .profiles
+                .first()
+                .context("Missing export profile")?;
+            ensure!(profile.path == root.join("managed") && !profile.zip);
+            ensure!(profile.names && !profile.inventory);
+            e.export_options.spawn_names = true;
+            e.export_options.ox_inventory = false;
             e.queue_export(root.join("sample.zip"), true)?;
         }
         17 => {
@@ -632,8 +776,20 @@ fn step(e: &mut Editor, root: &Path, i: usize) -> Result<()> {
             ensure!(!root.join("cancelled.zip").exists() && e.status.contains("cancelled"));
             e.dialogs.menu = None;
             e.dialogs.settings_open = true;
+            // Recreate the saved preferences left by a failed startup bind.
+            let occupied = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+            e.preferences.mcp_port = occupied.local_addr()?.port();
+            e.preferences.mcp_enabled = true;
+            let mut next = e.preferences.clone();
+            next.theme = Theme::Black;
+            e.apply_preferences(next)?;
         }
         19 => {
+            let mut saved = Preferences::load();
+            ensure!(saved.theme == Theme::Black && saved.mcp_enabled && e.mcp_server.is_none());
+            saved.mcp_enabled = false;
+            e.apply_preferences(saved)?;
+            ensure!(!e.preferences.mcp_enabled && e.mcp_server.is_none());
             e.dialogs.settings_open = false;
             e.start_weapon_draft()?;
             e.weapon_draft.as_mut().unwrap().id = "QA_DRAFT".into();
@@ -654,7 +810,6 @@ fn step(e: &mut Editor, root: &Path, i: usize) -> Result<()> {
             e.preview_asset("sample.ydr".into(), None)?;
         }
         21 => {
-            ensure!(e.visual.is_some());
             let model = e.viewer().context("Model not visible")?;
             model.options.pitch = 0.1;
             model.options.zoom = 1.3;
@@ -710,9 +865,7 @@ fn step(e: &mut Editor, root: &Path, i: usize) -> Result<()> {
             );
             e.dismiss_layer();
             ensure!(e.textures.texture_asset.is_none() && e.textures.texture_entries.is_empty());
-            e.preferences.autosave_seconds = 0;
             let backup = root.join("project/.backups/project-1.json");
-            ensure!(backup.exists());
             let p = WeaponPackProject::load_manifest(&backup)?;
             e.job = Some(Box::new(move || {
                 Ok(super::JobResult::Restore(super::ProjectSnapshot(
@@ -745,43 +898,37 @@ fn step(e: &mut Editor, root: &Path, i: usize) -> Result<()> {
         }
         28 => {
             ensure!(!e.save_pending && history::recovery().is_some() && e.error_notice.is_none());
+            // Leave a real redo branch for the rejected numeric edit below.
+            e.duplicate_selected_weapon()?;
+            e.undo(false)?;
+            ensure!(e.history.available(true));
         }
         29 => {
+            // Tab should leave the edit pending until Ctrl+S saves a different value.
+            e.preferences.autosave_seconds = 30;
             e.navigate_issue("Missing asset sample.ydr")?;
             ensure!(e.input.is_some() && e.selection.selected == 0);
             e.commit_input()?;
             e.selection
                 .selected_entries
                 .extend([(false, 0), (false, 1)]);
-            let n = e
-                .entry()
-                .unwrap()
-                .children
-                .iter()
-                .position(|n| n.tag == "Damage")
-                .unwrap();
-            let value = e.entry().unwrap().children[n]
-                .attr("value")
-                .unwrap()
-                .to_owned();
             e.open_sections
                 .insert(super::workbench::Section::Ballistics);
-            e.begin_input(super::workbench::input::Target::Stat(n, 0, false), value);
+            begin_damage(e)?;
         }
         30 => {
-            let project = WeaponPackProject::load(&root.join("project"))?;
-            ensure!(
-                project.weapons.iter().all(|entry| entry
-                    .info
-                    .child("Damage")
-                    .unwrap()
-                    .attr("value")
-                    == Some("22"))
-            );
+            ensure!(!e.save_pending && e.autosave_timer.is_none());
+            let disk = WeaponPackProject::load(&root.join("project"))?;
+            ensure!(disk.weapons.len() == 2);
+            for entry in &disk.weapons {
+                ensure!(
+                    entry.info.child("Damage").and_then(|n| n.attr("value")) == Some(CTRL_S_DAMAGE)
+                );
+            }
             ensure!(super::diagnostics::startup_log_path().is_file());
             e.dialogs.menu = Some(Menu::Help);
         }
-        stage if stage < 31 + 6 * dialog_cycles() => {
+        stage => {
             let cycle = (stage - 31) / 6;
             ensure!(count == 2);
             e.dialogs.menu = None;
@@ -801,17 +948,20 @@ fn step(e: &mut Editor, root: &Path, i: usize) -> Result<()> {
                 }
                 2 => {
                     ensure!(root.join(format!("archive_{cycle}.zip")).metadata()?.len() > 0);
+                    if cycle > 0 {
+                        e.preferences.backup_seconds = 60;
+                    }
                     e.add_assets()?;
                 }
                 3 => {
-                    ensure!(
-                        e.project
-                            .as_ref()
-                            .unwrap()
-                            .1
-                            .assets
-                            .contains("additional.ytd")
-                    );
+                    ensure!(project.assets.contains("additional.ytd"));
+                    ensure!(e.status.ends_with("streaming assets"));
+                    if cycle > 0 {
+                        ensure!(
+                            e.backup_retention() > 0,
+                            "Re-adding an asset consumed a backup"
+                        );
+                    }
                     e.add_metadata()?;
                 }
                 4 => {
@@ -823,11 +973,6 @@ fn step(e: &mut Editor, root: &Path, i: usize) -> Result<()> {
                     e.open()?;
                 }
             }
-        }
-        _ => {
-            ensure!(e.status.starts_with("Opened") && count == 2);
-            fs::write(root.join("passed"), "ok")?;
-            std::process::exit(0);
         }
     }
     Ok(())

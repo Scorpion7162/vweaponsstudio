@@ -52,7 +52,7 @@ impl Archetype {
             Self::Heavy => [40., 550., 300., 4.5],
             Self::Melee => [25., 75., 2., 0.],
             Self::Throwable => BaseWeapon::Ball.stats(),
-            Self::Utility => [0.; 4],
+            Self::Utility => BaseWeapon::LegacyDigiscanner.stats(),
         }
     }
 }
@@ -479,7 +479,7 @@ impl BaseWeapon {
     }
 }
 
-fn text(tag: &str, value: &str) -> Node {
+pub(crate) fn text(tag: &str, value: &str) -> Node {
     let mut node = Node::new(tag);
     node.text = value.to_owned();
     node
@@ -508,7 +508,7 @@ fn fill_missing_fields(target: &mut Node, reference: &Node, omitted: &str) {
     target.children.extend(missing);
 }
 
-fn value(tag: &str, value: impl ToString) -> Node {
+pub(crate) fn value(tag: &str, value: impl ToString) -> Node {
     let mut node = Node::new(tag);
     node.attributes = vec![("value".into(), value.to_string())];
     node
@@ -610,10 +610,14 @@ impl WeaponPackProject {
             .info
             .field("Name")
             .to_owned();
-        if previous == id {
+        if previous == id && !previous.is_empty() {
             return Ok(());
         }
         self.check_weapon_id(id, Some(index))?;
+        if previous.is_empty() {
+            set_text_field(&mut self.weapons[index].info, "Name", id);
+            return Ok(());
+        }
         ensure!(
             !self.weapons.iter().enumerate().any(|(other, entry)| {
                 other != index && entry.info.field("Name").eq_ignore_ascii_case(&previous)
@@ -621,7 +625,7 @@ impl WeaponPackProject {
             "This imported ID appears in multiple source entries. Rename a unique entry instead."
         );
         fn update(node: &mut Node, previous: &str, next: &str, slot: &str, next_slot: &str) {
-            if !previous.is_empty() && node.text.eq_ignore_ascii_case(previous) {
+            if node.text.eq_ignore_ascii_case(previous) {
                 node.text = next.into();
             } else if node.text.eq_ignore_ascii_case(slot) {
                 node.text = next_slot.into();
@@ -642,14 +646,6 @@ impl WeaponPackProject {
         }
         for entry in &mut self.weapons {
             update(&mut entry.info, &previous, id, &previous_slot, &next_slot);
-        }
-        if let Some(name) = self.weapons[index]
-            .info
-            .children
-            .iter_mut()
-            .find(|node| node.tag == "Name")
-        {
-            name.text = id.into();
         }
         Ok(())
     }
@@ -691,10 +687,10 @@ impl WeaponPackProject {
         model: &str,
         assets: Vec<String>,
     ) -> Result<()> {
-        let base = if archetype == Archetype::Throwable {
-            base.or(Some(BaseWeapon::Ball))
-        } else {
-            base
+        let base = match (archetype, base) {
+            (Archetype::Throwable, None) => Some(BaseWeapon::Ball),
+            (Archetype::Utility, None) => Some(BaseWeapon::LegacyDigiscanner),
+            _ => base,
         };
         ensure!(
             base.is_none_or(|base| BaseWeapon::for_class(archetype).contains(&base)),
@@ -761,25 +757,36 @@ impl WeaponPackProject {
         Ok(())
     }
 
+    fn model_names(&self) -> impl Iterator<Item = &str> {
+        self.metadata
+            .iter()
+            .filter(|file| file.kind == MetaKind::Archetypes)
+            .filter_map(|file| file.root.child("InitDatas"))
+            .flat_map(|items| &items.children)
+            .map(|item| item.field("modelName"))
+    }
+
     pub(crate) fn add_model_archetype(
         &mut self,
         model: &str,
         texture_dictionary: &str,
         reference: Option<&Node>,
     ) {
-        if model.is_empty()
-            || self.metadata.iter().any(|file| {
-                file.kind == MetaKind::Archetypes
-                    && file.root.child("InitDatas").is_some_and(|items| {
-                        items
-                            .children
-                            .iter()
-                            .any(|item| item.field("modelName").eq_ignore_ascii_case(model))
-                    })
-            })
+        if !model.is_empty()
+            && !self
+                .model_names()
+                .any(|name| name.eq_ignore_ascii_case(model))
         {
-            return;
+            self.append_model_archetype(model, texture_dictionary, reference);
         }
+    }
+
+    fn append_model_archetype(
+        &mut self,
+        model: &str,
+        texture_dictionary: &str,
+        reference: Option<&Node>,
+    ) {
         let mut item = reference.cloned().unwrap_or_else(|| {
             block(
                 "Item",
@@ -892,6 +899,8 @@ impl WeaponPackProject {
                 });
             }
         }
+        let mut known: std::collections::HashSet<_> =
+            self.model_names().map(str::to_ascii_lowercase).collect();
         let models: Vec<_> = self
             .weapons
             .iter()
@@ -900,24 +909,19 @@ impl WeaponPackProject {
                     .base_weapon
                     .or_else(|| weapon.template.map(|class| BaseWeapon::for_class(class)[0]))?;
                 let model = weapon.info.field("Model");
-                Some((
-                    model.to_owned(),
-                    model.to_owned(),
-                    base.legacy_profile()?.child("ModelArchetype"),
-                ))
+                Some((model, base.legacy_profile()?.child("ModelArchetype")))
             })
             .chain(
                 self.components
                     .iter()
                     .filter(|component| component.info.field("Name").starts_with("COMPONENT_VWS_"))
-                    .map(|component| {
-                        let model = component.info.field("Model").to_owned();
-                        (model.clone(), model, None)
-                    }),
+                    .map(|component| (component.info.field("Model"), None)),
             )
+            .filter(|(model, _)| !model.is_empty() && known.insert(model.to_ascii_lowercase()))
+            .map(|(model, reference)| (model.to_owned(), reference))
             .collect();
-        for (model, txd, reference) in models {
-            self.add_model_archetype(&model, &txd, reference);
+        for (model, reference) in models {
+            self.append_model_archetype(&model, &model, reference);
         }
     }
 
@@ -938,13 +942,16 @@ impl WeaponPackProject {
             kind: MetaKind::Animations,
             root: block("CWeaponAnimationsSets", vec![sets]),
         });
-        if matches!(base, BaseWeapon::Bat | BaseWeapon::Crowbar) {
-            self.add_melee_personality(id, base == BaseWeapon::Bat);
-        }
+        self.metadata.extend(Self::melee_personality(id, base));
         Ok(())
     }
 
-    fn add_melee_personality(&mut self, id: &str, two_handed: bool) {
+    pub(crate) fn melee_personality(id: &str, base: BaseWeapon) -> Option<MetaFile> {
+        let two_handed = match base {
+            BaseWeapon::Bat => true,
+            BaseWeapon::Crowbar => false,
+            _ => return None,
+        };
         let hands = if two_handed { "2H" } else { "1H" };
         let unholster = format!("UNHOLSTER_{hands}_MELEE");
         let weapons = || block("Weapons", vec![text("Item", id)]);
@@ -981,7 +988,7 @@ impl WeaponPackProject {
                 ],
             )
         });
-        self.metadata.push(MetaFile {
+        Some(MetaFile {
             kind: MetaKind::Personality,
             root: block(
                 "CPedModelInfo__PersonalityDataList",
@@ -1014,7 +1021,7 @@ impl WeaponPackProject {
                     block("MovementModes", modes.to_vec()),
                 ],
             ),
-        });
+        })
     }
 
     pub fn duplicate_weapon(&mut self, index: usize) -> Result<usize> {
@@ -1034,7 +1041,9 @@ impl WeaponPackProject {
             sequence += 1;
         };
         for child in &mut copy.info.children {
-            if child.tag == "Name" {
+            if child.tag == "Name"
+                || (child.tag == "HumanNameHash" && child.text.eq_ignore_ascii_case(&original))
+            {
                 child.text.clone_from(&id);
             }
             if child.tag == "Slot" {

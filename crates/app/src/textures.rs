@@ -46,22 +46,9 @@ impl Editor {
     }
 
     pub(in crate::workbench) fn ytd_confirmation(&self, cx: &mut Context<Self>) -> Div {
-        let count = self.project.as_ref().map_or(0, |(_, project)| {
-            project
-                .assets
-                .iter()
-                .filter(|asset| {
-                    std::path::Path::new(asset)
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("ytd"))
-                })
-                .count()
-        });
-        let valid = self
-            .textures
-            .texture_reduction
-            .parse::<u8>()
-            .is_ok_and(|value| value < 100);
+        let count = self.ytd_assets().count();
+        let valid = parse_reduction(&self.textures.texture_reduction).is_some();
+        let enabled = valid && count > 0 && !self.busy && !self.transferring;
         div()
             .flex()
             .flex_col()
@@ -132,7 +119,7 @@ impl Editor {
                         .px_3()
                         .rounded_md()
                         .when(
-                            valid && count > 0 && !self.busy && !self.transferring,
+                            enabled,
                             |control| {
                                 control.on_click(cx.listener(|this, _, _, cx| {
                                     let result = this.optimise_all_ytds();
@@ -143,10 +130,7 @@ impl Editor {
                                 }))
                             },
                         )
-                        .when(
-                            !valid || count == 0 || self.busy || self.transferring,
-                            |control| control.opacity(0.5),
-                        ),
+                        .when(!enabled, |control| control.opacity(0.5)),
                     ),
             )
     }
@@ -187,7 +171,7 @@ impl Editor {
                     move |b, _, window, _| {
                         measured.set(b);
                         let travel = b.size.width - px(16.);
-                        if travel <= px(0.) || max == 0 {
+                        if travel <= px(0.) {
                             return;
                         }
                         let origin = b.origin + point(px(8.), b.size.height / 2.);

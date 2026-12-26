@@ -1,4 +1,7 @@
 use super::*;
+
+const ADD_COMPONENT_ICON: &str = "add";
+
 impl Editor {
     pub(in crate::workbench) fn inspection_panel(
         &self,
@@ -77,20 +80,12 @@ impl Editor {
         drawer: Option<&Drawer>,
         cx: &mut Context<Self>,
     ) -> Div {
-        let pane = div()
-            .w(px(self.panes.width[1]))
-            .flex_shrink_0()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .bg(rgb(theme_color(SIDEBAR)))
-            .border_l_1()
-            .border_color(rgb(theme_color(LINE)));
         if let Some(crate::visual::Visual::Model(v)) =
             self.visual.as_ref().filter(|_| drawer.is_none())
         {
             return self.model_panel(v, cx);
         }
+        let pane = side_pane(self.panes.width[1]);
         if let Some(asset) = self
             .textures
             .texture_asset
@@ -113,8 +108,8 @@ impl Editor {
                         .text_color(rgb(theme_color(MUTED)))
                         .child(self.status.clone()),
                 );
-            if !self.textures.texture_entries.is_empty() {
-                let name = asset.clone();
+            let count = self.textures.texture_entries.len();
+            if count > 0 {
                 list = list.child(
                     button(
                         "toggle-batch",
@@ -131,6 +126,7 @@ impl Editor {
                     })),
                 );
                 if self.textures.batch_options_open {
+                    let name = asset.clone();
                     list = list.child(
                         card().p_2().child(self.texture_options(cx)).child(
                             button(
@@ -147,13 +143,7 @@ impl Editor {
                         ),
                     );
                 }
-            }
-            if self.textures.texture_entries.is_empty() && self.status == "Textures ready" {
-                list = list.child("This asset contains no textures.");
-            }
-            let asset = asset.clone();
-            let count = self.textures.texture_entries.len();
-            if count > 0 {
+                let asset = asset.clone();
                 list = list.child(
                     uniform_list(
                         "texture-cards",
@@ -163,6 +153,19 @@ impl Editor {
                                 .filter_map(|row| {
                                     let texture = this.textures.texture_entries.get(row)?;
                                     let index = texture.index;
+                                    let mip_action = |id: &'static str, label: String, halve| {
+                                        let asset = asset.clone();
+                                        button((id, index), "refresh", label).on_click(cx.listener(
+                                            move |this, _, _, cx| {
+                                                let result = this.queue_mip_generation(
+                                                    asset.clone(),
+                                                    index,
+                                                    halve,
+                                                );
+                                                this.report(result, cx);
+                                            },
+                                        ))
+                                    };
                                     Some(
                                         div().h(px(184.)).pb_2().child(
                                             card()
@@ -201,51 +204,23 @@ impl Editor {
                                                     }))
                                                 })
                                                 .when(texture.can_generate_mips, |row| {
-                                                    let full_asset = asset.clone();
-                                                    let half_asset = asset.clone();
-                                                    row.child(
-                                                        button(
-                                                            ("generate-mips", index),
-                                                            "refresh",
-                                                            "Generate mipmaps",
-                                                        )
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                let result = this
-                                                                    .queue_mip_generation(
-                                                                        full_asset.clone(),
-                                                                        index,
-                                                                        false,
-                                                                    );
-                                                                this.report(result, cx);
-                                                            },
-                                                        )),
-                                                    )
+                                                    row.child(mip_action(
+                                                        "generate-mips",
+                                                        "Generate mipmaps".into(),
+                                                        false,
+                                                    ))
                                                     .when(
                                                         texture.width.min(texture.height) >= 16,
                                                         |row| {
-                                                            row.child(
-                                                                button(
-                                                                    ("generate-half-mips", index),
-                                                                    "refresh",
-                                                                    format!(
-                                                                        "Generate mips at {} × {}",
-                                                                        texture.width / 2,
-                                                                        texture.height / 2
-                                                                    ),
-                                                                )
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, _, cx| {
-                                                                        let result = this
-                                                                            .queue_mip_generation(
-                                                                                half_asset.clone(),
-                                                                                index,
-                                                                                true,
-                                                                            );
-                                                                        this.report(result, cx);
-                                                                    },
-                                                                )),
-                                                            )
+                                                            row.child(mip_action(
+                                                                "generate-half-mips",
+                                                                format!(
+                                                                    "Generate mips at {} × {}",
+                                                                    texture.width / 2,
+                                                                    texture.height / 2
+                                                                ),
+                                                                true,
+                                                            ))
                                                         },
                                                     )
                                                 }),
@@ -258,6 +233,8 @@ impl Editor {
                     .flex_1()
                     .min_h(px(184.)),
                 );
+            } else if self.status == "Textures ready" {
+                list = list.child("This asset contains no textures.");
             }
             return pane.child(list);
         }
@@ -302,18 +279,10 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Div {
         let (_, project) = self.project.as_ref().unwrap();
-        let assets = if self.selection.components {
-            project
-                .components
-                .get(self.selection.selected)
-                .map(|entry| entry.assets.as_slice())
-        } else {
-            project
-                .weapons
-                .get(self.selection.selected)
-                .map(|entry| entry.assets.as_slice())
-        }
-        .unwrap_or_default();
+        let assets = self
+            .selected_entry()
+            .map(|(_, assets)| assets)
+            .unwrap_or_default();
         let mut files = card()
             .flex()
             .flex_col()
@@ -406,9 +375,9 @@ impl Editor {
             .flex_col()
             .gap_2()
             .child(heading("ATTACHMENTS"));
-        attachments =
-            attachments.child(button("add-component", "plus", "Add component…").on_click(
-                cx.listener(|this, _, _, cx| {
+        attachments = attachments.child(
+            button("add-component", ADD_COMPONENT_ICON, "Add component…").on_click(cx.listener(
+                |this, _, _, cx| {
                     this.dialogs.attachment_picker = None;
                     this.dialogs.component_picker = this
                         .dialogs
@@ -416,8 +385,9 @@ impl Editor {
                         .is_none()
                         .then_some(ComponentKind::Magazine);
                     cx.notify();
-                }),
-            ));
+                },
+            )),
+        );
         if let Some(kind) = self.dialogs.component_picker {
             let types = ComponentKind::ALL
                 .into_iter()
@@ -518,15 +488,6 @@ impl Editor {
             }
         }
         for (point_index, point) in points.iter().enumerate() {
-            let group = match point.field("AttachBone") {
-                "WAPClip" => "Magazine",
-                "WAPScop" | "WAPScop_2" => "Scope",
-                "WAPSupp" => "Muzzle",
-                "WAPBarrel" => "Barrel",
-                "WAPGrip" => "Grip",
-                "WAPFlsh" | "WAPFlshLasr" => "Flashlight",
-                _ => "Attachment",
-            };
             if let Some((list_index, entries)) = point
                 .children
                 .iter()
@@ -534,14 +495,14 @@ impl Editor {
                 .find(|(_, child)| child.tag == "Components")
             {
                 let bone = point.field("AttachBone");
-                let component_bone = match bone {
-                    "WAPClip" => "AAPClip",
-                    "WAPScop" | "WAPScop_2" => "AAPScop",
-                    "WAPSupp" => "AAPSupp",
-                    "WAPGrip" => "AAPGrip",
-                    "WAPFlsh" | "WAPFlshLasr" => "AAPFlsh",
-                    "WAPBarrel" => "AAPBarrel",
-                    _ => bone,
+                let (group, component_bone) = match bone {
+                    "WAPClip" => ("Magazine", "AAPClip"),
+                    "WAPScop" | "WAPScop_2" => ("Scope", "AAPScop"),
+                    "WAPSupp" => ("Muzzle", "AAPSupp"),
+                    "WAPGrip" => ("Grip", "AAPGrip"),
+                    "WAPFlsh" | "WAPFlshLasr" => ("Flashlight", "AAPFlsh"),
+                    "WAPBarrel" => ("Barrel", "AAPBarrel"),
+                    _ => ("Attachment", bone),
                 };
                 let bone = bone.to_ascii_lowercase();
                 let component_bone = component_bone.to_ascii_lowercase();
@@ -630,14 +591,9 @@ impl Editor {
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
                                             this.dialogs.component_picker = None;
-                                            this.dialogs.attachment_picker =
-                                                if this.dialogs.attachment_picker
-                                                    == Some(attachment_key)
-                                                {
-                                                    None
-                                                } else {
-                                                    Some(attachment_key)
-                                                };
+                                            let picker = &mut this.dialogs.attachment_picker;
+                                            *picker = (*picker != Some(attachment_key))
+                                                .then_some(attachment_key);
                                             cx.notify();
                                         },
                                     )),
@@ -686,5 +642,20 @@ impl Editor {
             .gap_3()
             .child(files)
             .child(attachments)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ADD_COMPONENT_ICON;
+    use gpui::AssetSource;
+    #[test]
+    fn add_component_icon_resolves() {
+        assert!(
+            crate::icons::Icons
+                .load(ADD_COMPONENT_ICON)
+                .unwrap()
+                .is_some()
+        );
     }
 }

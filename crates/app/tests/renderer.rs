@@ -22,6 +22,44 @@ fn cached_model_reloads_after_replacement() -> Result<()> {
 }
 
 #[test]
+fn cached_model_notices_added_and_replaced_dictionaries_across_lods() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = mapped_asset(dir.path(), 0)?;
+    let ytd = dir.path().join("sample.ytd");
+    let shared = dir.path().join("shared.ytd");
+    let data = std::fs::read(&ytd)?;
+    std::fs::remove_file(&ytd)?;
+    let mut engine = Engine::default();
+    let mut options = Options {
+        cpu: true,
+        ..Default::default()
+    };
+    let mut missing = |o: &Options| -> Result<bool> {
+        let (info, _) = engine.render(path.clone(), o)?;
+        Ok(info.missing.iter().any(|name| name == "diffuse"))
+    };
+    assert!(missing(&options)?);
+    std::fs::write(&ytd, &data)?;
+    assert!(!missing(&options)?);
+    options.zoom = 0.7;
+    assert!(!missing(&options)?);
+    std::fs::write(&ytd, b"truncated")?;
+    assert!(missing(&options)?);
+    std::fs::rename(&ytd, &shared)?;
+    std::fs::write(&shared, &data)?;
+    assert!(!missing(&options)?);
+    let modified = shared.metadata()?.modified()?;
+    std::fs::write(&shared, vec![0; data.len()])?;
+    std::fs::File::options()
+        .write(true)
+        .open(&shared)?
+        .set_modified(modified)?;
+    options.texture_revision += 1;
+    assert!(missing(&options)?);
+    Ok(())
+}
+
+#[test]
 fn cpu_lod_validation_and_recovery() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("sample.ydr");
@@ -34,6 +72,7 @@ fn cpu_lod_validation_and_recovery() -> Result<()> {
     assert!(e.render(path.clone(), &o).is_err());
     common::preview_assets(dir.path(), false)?;
     let (info, frame) = e.render(path.clone(), &o)?;
+    assert_eq!(frame.pixels.len(), 384 * 384 * 4);
     assert_eq!(info.available, [0, 1]);
     assert_eq!(info.lod, 0);
     assert_eq!(info.triangles, 1);
@@ -52,6 +91,7 @@ fn cpu_lod_validation_and_recovery() -> Result<()> {
     o.hidden.push(0);
     let (info, empty) = e.render(path.clone(), &o)?;
     assert_eq!(info.lod, 0);
+    assert_eq!(empty.pixels.len(), 384 * 384 * 4);
     assert!(
         empty
             .pixels
@@ -311,6 +351,24 @@ fn transparent_pixels_respect_the_draw_bucket() -> Result<()> {
         let sub = dir.path().join(bucket.to_string());
         let path = mapped_asset(&sub, bucket)?;
         let ytd = sub.join("sample.ytd");
+        let mut o = Options {
+            size: [128, 128],
+            pitch: 0.,
+            aa: false,
+            pick: Some([0.2, -0.2]),
+            ..Default::default()
+        };
+        let (info, original) = engine.render(path.clone(), &o)?;
+        assert!(!info.device.starts_with("CPU"), "{}", info.device);
+        assert_eq!(info.picked, Some(0));
+        assert!(
+            original
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[0] > 120)
+        );
         let bytes = std::fs::read(&ytd)?;
         let mut data = vec![];
         flate2::read::DeflateDecoder::new(&bytes[16..]).read_to_end(&mut data)?;
@@ -321,20 +379,28 @@ fn transparent_pixels_respect_the_draw_bucket() -> Result<()> {
         let mut encoder =
             flate2::write::DeflateEncoder::new(bytes[..16].to_vec(), flate2::Compression::fast());
         encoder.write_all(&data)?;
-        std::fs::write(ytd, encoder.finish()?)?;
-        let mut o = Options {
-            size: [128, 128],
-            aa: false,
-            ..Default::default()
-        };
-        let (_, img) = engine.render(path.clone(), &o)?;
+        std::fs::write(&ytd, encoder.finish()?)?;
+        std::fs::File::options()
+            .write(true)
+            .open(&ytd)?
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(100))?;
+        let (info, img) = engine.render(path.clone(), &o)?;
+        assert!(!info.device.starts_with("CPU"), "{}", info.device);
+        assert_eq!(info.picked, (bucket == 0).then_some(0));
+        assert_eq!(img.pixels.len(), 128 * 128 * 4);
         assert_eq!(
             img.pixels.as_chunks::<4>().0.iter().any(|p| p[0] > 120),
             bucket == 0
         );
         o.channel = 1;
-        let (_, rgb) = engine.render(path, &o)?;
+        let (info, rgb) = engine.render(path.clone(), &o)?;
+        assert_eq!(info.picked, Some(0));
         assert!(rgb.pixels.as_chunks::<4>().0.iter().any(|p| p[0] > 120));
+        o.channel = 0;
+        o.highlight = true;
+        assert_eq!(engine.render(path.clone(), &o)?.0.picked, Some(0));
+        o.hidden.push(0);
+        assert_eq!(engine.render(path, &o)?.0.picked, None);
     }
     Ok(())
 }
@@ -356,6 +422,7 @@ fn library_index_preserves_lookup_and_recovers_from_invalid_entries() -> Result<
     assert_eq!(load()?.textures["diffuse"].pixels, expected);
     for invalid in [
         "{",
+        "{}",
         "{\"diffuse\":\"../outside.ytd\"}",
         "{\"diffuse\":\"missing.ytd\"}",
     ] {
@@ -390,6 +457,8 @@ fn native_display_rows_and_1440p_latency() -> Result<()> {
                 ..options.clone()
             },
         )?;
+        let [w, h] = if cpu { [384, 384] } else { options.size };
+        assert_eq!(native.pixels.len(), (w * h * 4) as usize);
         assert_eq!(native.pixels.len(), rgba.pixels.len());
         for (bg, rg) in native
             .pixels
@@ -441,6 +510,7 @@ fn tiled_export_matches_full_frame() -> Result<()> {
         };
         let (report, full) = engine.render(path.clone(), &opts)?;
         assert!(!report.device.starts_with("CPU"), "{}", report.device);
+        assert_eq!(full.pixels.len(), 640 * 360 * 4);
         let mut tiles = Vec::new();
         opts.size[1] = 24;
         for i in 0..15 {

@@ -7,13 +7,27 @@ pub(crate) struct Tools {
     pub settings: String,
     pub pinned: Option<std::sync::Arc<RenderImage>>,
     pub tabs: Vec<(PathBuf, String)>,
+    tab_identities: std::collections::HashMap<PathBuf, PathBuf>,
 }
 impl Tools {
     pub fn remember(&mut self, path: &std::path::Path, name: &str) {
-        if let Some(tab) = self.tabs.iter_mut().find(|t| t.0 == path) {
-            tab.1 = name.into();
+        // Resolve once on open. Keep the selected tab's spelling in sync with Editor::project.
+        let identity = crate::project_tools::project_path(path);
+        if let Some(tab) = self.tabs.iter_mut().find(|(folder, _)| {
+            folder == path || self.tab_identities.get(folder) == Some(&identity)
+        }) {
+            self.tab_identities.remove(&tab.0);
+            *tab = (path.into(), name.into());
         } else {
             self.tabs.push((path.into(), name.into()));
+        }
+        self.tab_identities.insert(path.into(), identity);
+    }
+
+    fn close_tab(&mut self, index: usize) {
+        if index < self.tabs.len() {
+            let (path, _) = self.tabs.remove(index);
+            self.tab_identities.remove(&path);
         }
     }
 }
@@ -82,13 +96,6 @@ impl Editor {
         self.flush_preferences(cx);
     }
     pub(super) fn tools_view(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let row = div()
-            .flex()
-            .flex_wrap()
-            .gap_1()
-            .px_2()
-            .py_1()
-            .bg(rgb(theme_color(SIDEBAR)));
         if self.tools.palette {
             let items = self.commands();
             return Some(
@@ -132,6 +139,13 @@ impl Editor {
         if self.tools.tabs.len() < 2 || self.dialogs.settings_open {
             return None;
         }
+        let row = div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .bg(rgb(theme_color(SIDEBAR)));
         Some(
             row.children(self.tools.tabs.iter().enumerate().map(|(i, (path, name))| {
                 let selected = path == current;
@@ -164,9 +178,7 @@ impl Editor {
                                 .cursor_pointer()
                                 .child("×")
                                 .on_click(cx.listener(move |e, _, _, cx| {
-                                    if i < e.tools.tabs.len() {
-                                        e.tools.tabs.remove(i);
-                                    }
+                                    e.tools.close_tab(i);
                                     cx.notify();
                                 })),
                         )
@@ -193,7 +205,7 @@ impl Editor {
             tasks.push("Operation queued");
         }
         if self.updates.running {
-            tasks.push("Checking for updates");
+            tasks.push(self.updates.message.as_str());
         }
         match &self.visual {
             Some(crate::visual::Visual::Model(v)) if v.pending => tasks.push("Rendering model"),
@@ -242,10 +254,38 @@ mod tests {
     #[test]
     fn tabs_keep_one_entry_per_folder() {
         let mut state = Tools::default();
-        state.remember(std::path::Path::new("one"), "First");
-        state.remember(std::path::Path::new("two"), "Second");
-        state.remember(std::path::Path::new("one"), "Renamed");
+        let [one, two] = ["one", "two"].map(std::path::PathBuf::from);
+        state.remember(&one, "First");
+        state.remember(&two, "Second");
+        state.remember(&one, "Renamed");
+        assert_eq!(
+            state.tabs,
+            [(one, "Renamed".into()), (two, "Second".into())]
+        );
+    }
+
+    #[test]
+    fn aliases_reuse_the_tab_and_select_the_latest_open_path() -> std::io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let project = root.path().join("project");
+        let other = root.path().join("other");
+        std::fs::create_dir(&project)?;
+        std::fs::create_dir(&other)?;
+        let alias = other.join("..").join("project");
+        let mut state = Tools::default();
+        state.remember(&project, "First");
+        state.remember(&other, "Other");
+        state.remember(&alias, "Renamed");
+        assert_eq!(
+            state.tabs,
+            [(alias, "Renamed".into()), (other.clone(), "Other".into())]
+        );
+        state.remember(&project, "First");
         assert_eq!(state.tabs.len(), 2);
-        assert_eq!(state.tabs[0].1, "Renamed");
+        assert_eq!(state.tabs[0].0, project);
+        state.close_tab(0);
+        assert_eq!(state.tabs, [(other, "Other".into())]);
+        assert_eq!(state.tab_identities.len(), 1);
+        Ok(())
     }
 }

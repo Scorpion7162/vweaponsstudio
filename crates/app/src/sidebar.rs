@@ -1,5 +1,75 @@
 use super::*;
+
+enum EntryClick {
+    Select,
+    Toggle,
+    Context,
+}
+
+impl SelectionState {
+    fn entry_click_target(
+        &mut self,
+        clicked: (bool, usize),
+        click: EntryClick,
+        input_pending: bool,
+    ) -> Option<(bool, usize)> {
+        // GPUI can deliver mouse-up even when a rejected edit stopped mouse-down.
+        if input_pending {
+            return None;
+        }
+        let active = (self.components, self.selected);
+        let selected = &mut self.selected_entries;
+        match click {
+            EntryClick::Toggle => {
+                if selected.is_empty() {
+                    selected.insert(active);
+                }
+                if selected.len() > 1 && selected.remove(&clicked) {
+                    return if selected.contains(&active) {
+                        Some(active)
+                    } else {
+                        selected.first().copied()
+                    };
+                }
+            }
+            EntryClick::Context if selected.contains(&clicked) => return Some(clicked),
+            EntryClick::Select | EntryClick::Context => selected.clear(),
+        }
+        selected.insert(clicked);
+        Some(clicked)
+    }
+}
+
+fn entry_row_id(components: bool, index: usize, row: usize) -> ElementId {
+    if components {
+        // A shared component can appear under several expanded weapons.
+        format!("component-{index}-{row}").into()
+    } else {
+        ("weapon", index).into()
+    }
+}
+
+fn entry_matches(info: &Node, assets: &[String], query: &str) -> bool {
+    query.is_empty()
+        || node_matches(info, query)
+        || assets
+            .iter()
+            .any(|name| contains_ascii_ignore_case(name, query))
+}
+
 impl Editor {
+    fn select_sidebar_entry(&mut self, clicked: (bool, usize), click: EntryClick) -> bool {
+        let Some((components, index)) =
+            self.selection
+                .entry_click_target(clicked, click, self.input.is_some())
+        else {
+            return false;
+        };
+        self.select_entry(components, index);
+        self.preview = None;
+        true
+    }
+
     pub(crate) fn navigate_sidebar(&mut self, key: &str) {
         let Some((_, project)) = &self.project else {
             return;
@@ -51,8 +121,20 @@ impl Editor {
             collapsed: self.selection.collapsed_weapons,
             branches: self.selection.collapsed_weapon_nodes.clone(),
         };
+        let rows = std::sync::Arc::new(key.rows(project, files));
+        self.render_cache.sidebar.replace(Some((key, rows.clone())));
+        rows
+    }
+}
+
+impl SidebarKey {
+    fn rows(
+        &self,
+        project: &WeaponPackProject,
+        files: &std::collections::BTreeMap<String, String>,
+    ) -> Vec<SidebarRow> {
         let mut items = Vec::new();
-        let query = key.query.as_str();
+        let query = self.query.as_str();
         let mut matching_weapons = 0;
         for (patch, heading) in [(false, "ADD-ON WEAPONS"), (true, "BASE OVERRIDES")] {
             let weapons: Vec<_> = project
@@ -60,18 +142,12 @@ impl Editor {
                 .iter()
                 .enumerate()
                 .filter(|(_, entry)| {
-                    entry.patch == patch
-                        && (query.is_empty()
-                            || node_matches(&entry.info, query)
-                            || entry
-                                .assets
-                                .iter()
-                                .any(|n| contains_ascii_ignore_case(n, query)))
+                    entry.patch == patch && entry_matches(&entry.info, &entry.assets, query)
                 })
                 .collect();
             matching_weapons += weapons.len();
             items.push(SidebarRow::WeaponGroup(patch, heading));
-            if self.selection.collapsed_weapons[usize::from(patch)] && query.is_empty() {
+            if self.collapsed[usize::from(patch)] && query.is_empty() {
                 continue;
             }
             let mut by_folder = std::collections::BTreeMap::<_, Vec<_>>::new();
@@ -112,7 +188,7 @@ impl Editor {
                     }
                     let branch = WeaponBranch::Class(patch, class);
                     items.push(SidebarRow::Branch(branch, class.label().into(), 16.));
-                    if query.is_empty() && self.selection.collapsed_weapon_nodes.contains(&branch) {
+                    if query.is_empty() && self.branches.contains(&branch) {
                         continue;
                     }
                 }
@@ -120,7 +196,7 @@ impl Editor {
                     let branch = WeaponBranch::Folder(id);
                     let indent = if class.is_some() { 28. } else { 16. };
                     items.push(SidebarRow::Branch(branch, folder.name.clone(), indent));
-                    if query.is_empty() && self.selection.collapsed_weapon_nodes.contains(&branch) {
+                    if query.is_empty() && self.branches.contains(&branch) {
                         continue;
                     }
                     items.extend(by_folder.remove(&id).into_iter().flatten().map(
@@ -144,16 +220,13 @@ impl Editor {
         }
         if !project.components.is_empty() {
             items.push(SidebarRow::Header("COMPONENTS"));
-            let by_name: std::collections::HashMap<_, Vec<_>> = {
-                let mut names = std::collections::HashMap::<_, Vec<_>>::new();
-                for (index, entry) in project.components.iter().enumerate() {
-                    names
-                        .entry(entry.info.field("Name").to_ascii_uppercase())
-                        .or_default()
-                        .push(index);
-                }
-                names
-            };
+            let mut by_name = std::collections::HashMap::<_, Vec<_>>::new();
+            for (index, entry) in project.components.iter().enumerate() {
+                by_name
+                    .entry(entry.info.field("Name").to_ascii_uppercase())
+                    .or_default()
+                    .push(index);
+            }
             let mut grouped = std::collections::BTreeMap::<_, Vec<_>>::new();
             let mut linked = std::collections::BTreeSet::new();
             for (index, weapon) in project.weapons.iter().enumerate() {
@@ -176,9 +249,10 @@ impl Editor {
                 if !components.is_empty()
                     && (query.is_empty()
                         || node_matches(&weapon.info, query)
-                        || components
-                            .iter()
-                            .any(|&id| node_matches(&project.components[id].info, query)))
+                        || components.iter().any(|&id| {
+                            let entry = &project.components[id];
+                            entry_matches(&entry.info, &entry.assets, query)
+                        }))
                 {
                     grouped
                         .entry(sidebar_class(weapon))
@@ -189,7 +263,7 @@ impl Editor {
             for (class, weapons) in grouped {
                 let branch = WeaponBranch::ComponentClass(class);
                 items.push(SidebarRow::Branch(branch, class.label().into(), 10.));
-                if query.is_empty() && self.selection.collapsed_weapon_nodes.contains(&branch) {
+                if query.is_empty() && self.branches.contains(&branch) {
                     continue;
                 }
                 for (index, components) in weapons {
@@ -199,7 +273,7 @@ impl Editor {
                         project.weapons[index].info.field("Name").into(),
                         20.,
                     ));
-                    if query.is_empty() && self.selection.collapsed_weapon_nodes.contains(&branch) {
+                    if query.is_empty() && self.branches.contains(&branch) {
                         continue;
                     }
                     items.extend(components.into_iter().map(|id| {
@@ -217,13 +291,7 @@ impl Editor {
                 .iter()
                 .enumerate()
                 .filter(|(id, entry)| {
-                    !linked.contains(id)
-                        && (query.is_empty()
-                            || node_matches(&entry.info, query)
-                            || entry
-                                .assets
-                                .iter()
-                                .any(|n| n.to_ascii_lowercase().contains(query)))
+                    !linked.contains(id) && entry_matches(&entry.info, &entry.assets, query)
                 })
                 .collect();
             if !unlinked.is_empty() {
@@ -233,7 +301,7 @@ impl Editor {
                     "Unlinked components".into(),
                     10.,
                 ));
-                if !query.is_empty() || !self.selection.collapsed_weapon_nodes.contains(&branch) {
+                if !query.is_empty() || !self.branches.contains(&branch) {
                     items.extend(unlinked.into_iter().map(|(id, entry)| {
                         SidebarRow::Entry(id, true, entry.info.field("Name").into(), 20.)
                     }));
@@ -276,11 +344,11 @@ impl Editor {
                 );
             }
         }
-        let rows = std::sync::Arc::new(items);
-        self.render_cache.sidebar.replace(Some((key, rows.clone())));
-        rows
+        items
     }
+}
 
+impl Editor {
     pub(super) fn sidebar(
         &self,
         project: &WeaponPackProject,
@@ -361,7 +429,7 @@ impl Editor {
                                 let collapsed =
                                     this.selection.collapsed_weapon_nodes.contains(&branch)
                                         && this.selection.weapon_filter.trim().is_empty();
-                                bare_control(("weapon-branch", index), "")
+                                let row = bare_control(("weapon-branch", index), "")
                                     .w_full()
                                     .h(px(28.))
                                     .pl(px(*indent))
@@ -383,49 +451,43 @@ impl Editor {
                                             this.selection.collapsed_weapon_nodes.insert(branch);
                                         }
                                         cx.notify();
-                                    }))
-                                    .when(matches!(branch, WeaponBranch::Class(..)), |row| {
-                                        row.on_mouse_up(
-                                            MouseButton::Right,
-                                            cx.listener(
-                                                move |this, event: &MouseUpEvent, window, cx| {
-                                                    if let WeaponBranch::Class(patch, class) =
-                                                        branch
-                                                    {
-                                                        this.begin_sidebar_folder(
-                                                            patch,
-                                                            Some(class),
-                                                            event.position,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    }
-                                                },
-                                            ),
-                                        )
-                                    })
-                                    .when(matches!(branch, WeaponBranch::Folder(_)), |row| {
-                                        row.drag_over::<WeaponDrag>(|row, _, _, _| {
+                                    }));
+                                match branch {
+                                    WeaponBranch::Class(patch, class) => row.on_mouse_up(
+                                        MouseButton::Right,
+                                        cx.listener(
+                                            move |this, event: &MouseUpEvent, window, cx| {
+                                                this.begin_sidebar_folder(
+                                                    patch,
+                                                    Some(class),
+                                                    event.position,
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        ),
+                                    ),
+                                    WeaponBranch::Folder(folder) => row
+                                        .drag_over::<WeaponDrag>(|row, _, _, _| {
                                             row.bg(rgb(theme_color(INPUT)))
                                                 .text_color(rgb(theme_color(ACCENT)))
                                         })
-                                        .on_drop(
-                                            cx.listener(move |this, drag: &WeaponDrag, _, cx| {
-                                                if let WeaponBranch::Folder(folder) = branch {
-                                                    let result = this.organise_weapon_from(
-                                                        drag.index,
-                                                        None,
-                                                        Some(folder),
-                                                    );
-                                                    this.report(result, cx);
-                                                }
-                                            }),
-                                        )
-                                    })
-                                    .into_any_element()
+                                        .on_drop(cx.listener(
+                                            move |this, drag: &WeaponDrag, _, cx| {
+                                                let result = this.organise_weapon_from(
+                                                    drag.index,
+                                                    None,
+                                                    Some(folder),
+                                                );
+                                                this.report(result, cx);
+                                            },
+                                        )),
+                                    _ => row,
+                                }
+                                .into_any_element()
                             }
-                            SidebarRow::Entry(index, components, name, indent) => this
-                                .entry_row(*index, *components, name, cx)
+                            SidebarRow::Entry(entry, components, name, indent) => this
+                                .entry_row(*entry, *components, index, name, cx)
                                 .pl(px(*indent))
                                 .into_any_element(),
                             SidebarRow::File(name) => {
@@ -590,7 +652,6 @@ impl Editor {
                                         .weapon_scroll
                                         .scroll_to_item(0, ScrollStrategy::Top);
                                     this.search_input(window, cx);
-                                    cx.notify();
                                 },
                             )))
                         }),
@@ -656,6 +717,9 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.input.is_some() {
+            return;
+        }
         self.dialogs.menu = None;
         self.dialogs.entry_menu = Some(position);
         self.dialogs.organise_menu = Some(OrganiseMenu::NewFolder {
@@ -913,6 +977,15 @@ impl Editor {
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let popup = |menu: Stateful<Div>| {
+            deferred(
+                anchored()
+                    .position(position)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(menu),
+            )
+            .with_priority(2)
+        };
         if let Some(state) = &self.dialogs.organise_menu {
             let panel = div()
                 .id("weapon-organisation")
@@ -923,13 +996,7 @@ impl Editor {
                     cx.notify();
                 }))
                 .child(self.organisation_panel(state, cx));
-            return deferred(
-                anchored()
-                    .position(position)
-                    .snap_to_window_with_margin(px(8.))
-                    .child(panel),
-            )
-            .with_priority(2);
+            return popup(panel);
         }
         let menu = div()
             .id("entry-context")
@@ -1023,18 +1090,13 @@ impl Editor {
                     this.report(result, cx);
                 })),
             );
-        deferred(
-            anchored()
-                .position(position)
-                .snap_to_window_with_margin(px(8.))
-                .child(menu),
-        )
-        .with_priority(2)
+        popup(menu)
     }
     pub(super) fn entry_row(
         &self,
         index: usize,
         components: bool,
+        row: usize,
         name: &str,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -1051,7 +1113,7 @@ impl Editor {
                     .input
                     .as_ref()
                     .is_some_and(input::Session::changed_field));
-        bare_control((if components { "component" } else { "weapon" }, index), "")
+        bare_control(entry_row_id(components, index, row), "")
             .w_full()
             .relative()
             .h(px(34.))
@@ -1120,9 +1182,12 @@ impl Editor {
                                         })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.select_entry(false, index);
-
-                                            this.preview = None;
+                                            if !this.select_sidebar_entry(
+                                                (false, index),
+                                                EntryClick::Select,
+                                            ) {
+                                                return;
+                                            }
                                             let result = if remove {
                                                 this.delete_selected_weapon()
                                             } else {
@@ -1138,17 +1203,9 @@ impl Editor {
             .on_mouse_up(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseUpEvent, _, cx| {
-                    if !this
-                        .selection
-                        .selected_entries
-                        .contains(&(components, index))
-                    {
-                        this.selection.selected_entries.clear();
-                        this.selection.selected_entries.insert((components, index));
+                    if !this.select_sidebar_entry((components, index), EntryClick::Context) {
+                        return;
                     }
-                    this.select_entry(components, index);
-
-                    this.preview = None;
                     this.dialogs.menu = None;
                     this.dialogs.organise_menu = None;
                     this.dialogs.entry_menu = Some(event.position);
@@ -1160,24 +1217,160 @@ impl Editor {
                     this.report(Err(err), cx);
                     return;
                 }
-                if shortcut_modifier(&event.modifiers()) {
-                    if this.selection.selected_entries.is_empty() {
-                        this.selection
-                            .selected_entries
-                            .insert((this.selection.components, this.selection.selected));
-                    }
-                    if !this.selection.selected_entries.insert((components, index)) {
-                        this.selection.selected_entries.remove(&(components, index));
-                    }
+                let click = if shortcut_modifier(&event.modifiers()) {
+                    EntryClick::Toggle
                 } else {
-                    this.selection.selected_entries.clear();
-                    this.selection.selected_entries.insert((components, index));
-                }
-                this.select_entry(components, index);
+                    EntryClick::Select
+                };
+                this.select_sidebar_entry((components, index), click);
                 this.start_job(cx);
-
-                this.preview = None;
                 cx.notify();
             }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EntryClick, SelectionState, SidebarKey, SidebarRow, WeaponBranch, entry_row_id};
+    use anyhow::Result;
+    use gpui::UniformListScrollHandle;
+    use std::collections::BTreeSet;
+    use vweapons_core::{Archetype, ComponentKind, WeaponPackProject};
+
+    fn selection() -> SelectionState {
+        SelectionState {
+            selected: 0,
+            components: false,
+            selected_entries: BTreeSet::new(),
+            weapon_filter: String::new(),
+            weapon_scroll: UniformListScrollHandle::new(),
+            collapsed_weapons: [false; 2],
+            collapsed_weapon_nodes: BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn ctrl_deselect_returns_the_edit_target_to_the_remaining_entry() {
+        let mut state = selection();
+        let a = (false, 0);
+        let b = (false, 1);
+        for (clicked, click, expected) in [
+            (a, EntryClick::Select, a),
+            (b, EntryClick::Toggle, b),
+            (b, EntryClick::Toggle, a),
+            (a, EntryClick::Toggle, a),
+        ] {
+            let target = state.entry_click_target(clicked, click, false).unwrap();
+            assert_eq!(target, expected);
+            assert!(state.selected_entries.contains(&target));
+            (state.components, state.selected) = target;
+        }
+        assert_eq!(state.selected_entries, BTreeSet::from([a]));
+    }
+
+    #[test]
+    fn removing_an_inactive_weapon_preserves_the_active_component() {
+        let mut state = selection();
+        let component = (true, 0);
+        assert_eq!(
+            state.entry_click_target(component, EntryClick::Toggle, false),
+            Some(component)
+        );
+        state.components = true;
+        state.selected_entries.insert((false, 1));
+        assert_eq!(
+            state.entry_click_target((false, 0), EntryClick::Toggle, false),
+            Some(component)
+        );
+        assert_eq!(
+            state.selected_entries,
+            BTreeSet::from([(false, 1), component])
+        );
+    }
+
+    #[test]
+    fn right_release_cannot_retarget_a_pending_edit() {
+        let mut state = selection();
+        let a = (false, 0);
+        let b = (false, 1);
+        state.selected_entries.insert(a);
+        assert_eq!(state.entry_click_target(b, EntryClick::Context, true), None);
+        assert_eq!(state.selected_entries, BTreeSet::from([a]));
+        assert_eq!(
+            state.entry_click_target(b, EntryClick::Context, false),
+            Some(b)
+        );
+        assert_eq!(state.selected_entries, BTreeSet::from([b]));
+
+        state.selected_entries.insert(a);
+        assert_eq!(state.entry_click_target(b, EntryClick::Context, true), None);
+        assert_eq!(
+            state.entry_click_target(b, EntryClick::Context, false),
+            Some(b)
+        );
+        assert_eq!(state.selected_entries, BTreeSet::from([a, b]));
+    }
+
+    fn shared_component_rows(query: &str) -> Result<Vec<SidebarRow>> {
+        let mut project = WeaponPackProject::new("shared");
+        project.add_base_weapon("WEAPON_ONE", Archetype::Pistol, None, "demo", vec![])?;
+        project
+            .assets
+            .extend(["Optic.ydr".into(), "Optic_HI.YTD".into()]);
+        project.link_component(0, ComponentKind::Scope, "Optic.ydr")?;
+        project.duplicate_weapon(0)?;
+        let key = SidebarKey {
+            query: query.into(),
+            advanced: false,
+            collapsed: [false; 2],
+            branches: BTreeSet::new(),
+        };
+        Ok(key.rows(&project, &Default::default()))
+    }
+
+    #[test]
+    fn shared_component_rows_have_distinct_ids_and_one_selection_target() -> Result<()> {
+        let rows = shared_component_rows("")?;
+        let occurrences: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(row, item)| {
+                if let SidebarRow::Entry(index, true, ..) = item {
+                    Some((*index, entry_row_id(true, *index, row)))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(occurrences.len(), 2);
+        assert_eq!(occurrences[0].0, occurrences[1].0);
+        assert_ne!(occurrences[0].1, occurrences[1].1);
+        Ok(())
+    }
+
+    #[test]
+    fn linked_component_filename_finds_each_parent_and_its_component() -> Result<()> {
+        let rows = shared_component_rows("optic_hi.ytd")?;
+        let parents: Vec<_> = rows
+            .windows(2)
+            .filter_map(|pair| match pair {
+                [
+                    SidebarRow::Branch(WeaponBranch::ComponentWeapon(weapon), ..),
+                    SidebarRow::Entry(0, true, ..),
+                ] => Some(*weapon),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(parents, [0, 1]);
+        assert!(!rows.iter().any(|row| matches!(
+            row,
+            SidebarRow::Branch(WeaponBranch::UnlinkedComponents, ..)
+        )));
+        assert!(
+            !shared_component_rows("missing.ytd")?
+                .iter()
+                .any(|row| matches!(row, SidebarRow::Entry(_, true, ..)))
+        );
+        Ok(())
     }
 }

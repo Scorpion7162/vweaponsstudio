@@ -6,9 +6,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Theme {
-    #[default]
     Carbon,
     Black,
     Light,
@@ -191,11 +190,26 @@ mod tests {
             backup_count: usize::MAX,
             mcp_enabled: true,
             mcp_port: 0,
+            profiles: (0..7)
+                .map(|i| ExportProfile {
+                    path: i.to_string().into(),
+                    zip: false,
+                    inventory: false,
+                    names: false,
+                })
+                .collect(),
             ..Default::default()
         };
         p.normalize();
         assert_eq!(p.backup_count, 100);
         assert!(!p.mcp_enabled);
+        assert_eq!(p.mcp_port, 38121);
+        assert!(
+            p.profiles
+                .iter()
+                .map(|v| &v.path)
+                .eq(["0", "1", "2", "3", "4"].iter().map(Path::new))
+        );
     }
 
     #[test]

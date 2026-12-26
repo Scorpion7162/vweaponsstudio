@@ -1,6 +1,10 @@
 use crate::{WeaponPackProject, asset_name, textures::Resource};
 use anyhow::{Context, Result, ensure};
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
 #[derive(Clone)]
 pub struct PixelsPreview {
@@ -40,6 +44,32 @@ pub struct BlockMap {
     pub levels: u32,
     pub data: Vec<u8>,
 }
+impl BlockMap {
+    fn decode_top(&self, width: usize, height: usize) -> Result<PixelsPreview> {
+        ensure!(
+            self.levels > 0 && (1..=4096).contains(&width) && (1..=4096).contains(&height),
+            "Invalid native texture layout"
+        );
+        let codec = if self.bc1 {
+            texpresso::Format::Bc1
+        } else {
+            texpresso::Format::Bc3
+        };
+        let bytes = codec.compressed_size(width, height);
+        let data = self
+            .data
+            .get(..bytes)
+            .context("Incomplete native texture")?;
+        let mut pixels = vec![0; width * height * 4];
+        codec.decompress(data, width, height, &mut pixels);
+        Ok(PixelsPreview {
+            width,
+            height,
+            pixels,
+            bytes,
+        })
+    }
+}
 #[derive(Default)]
 pub struct Mesh {
     pub blocks: BTreeMap<String, BlockMap>,
@@ -50,6 +80,7 @@ pub struct Mesh {
     pub normals: Vec<[f32; 3]>,
     pub triangles: Vec<[u32; 3]>,
     pub textures: BTreeMap<String, PixelsPreview>,
+    pub texture_sources: BTreeMap<PathBuf, Option<(u64, SystemTime)>>,
     pub materials: Vec<Material>,
     pub parts: Vec<Part>,
     pub lod: usize,
@@ -103,7 +134,6 @@ impl Buffers<'_> {
             .context("Invalid texture name")?;
         Ok(String::from_utf8_lossy(&bytes[..end]).to_ascii_lowercase())
     }
-    // Legacy shader parameters are followed by inline vector data, then sampler hashes.
     fn skeleton(&self) -> Result<Vec<Bone>> {
         let Ok(sk) = self.ptr(24) else {
             return Ok(vec![]);
@@ -163,6 +193,7 @@ impl Buffers<'_> {
                 if count == 0 {
                     return Ok(m);
                 }
+                // Legacy shader parameters are followed by inline vector data, then sampler hashes.
                 let base = self.ptr(s)?;
                 let mut hashes = base + 16 * count;
                 for i in 0..count {
@@ -238,6 +269,15 @@ impl WeaponPackProject {
         Ok(folder.join("assets").join(name))
     }
 }
+const MAX_LIBRARY_INDEX_BYTES: u64 = 8 * 1024 * 1024;
+
+fn library_dictionary(name: &str) -> bool {
+    asset_name(name).is_ok()
+        && Path::new(name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("ytd"))
+}
+
 fn library_index(path: &Path) -> Result<std::sync::Arc<BTreeMap<String, String>>> {
     use std::sync::{Arc, Mutex};
     type Index = Arc<BTreeMap<String, String>>;
@@ -246,7 +286,7 @@ fn library_index(path: &Path) -> Result<std::sync::Arc<BTreeMap<String, String>>
     let file = std::fs::File::open(path)?;
     let meta = file.metadata()?;
     ensure!(
-        meta.is_file() && meta.len() <= 8 * 1024 * 1024,
+        meta.is_file() && meta.len() <= MAX_LIBRARY_INDEX_BYTES,
         "Invalid texture index"
     );
     let time = meta.modified()?;
@@ -259,10 +299,27 @@ fn library_index(path: &Path) -> Result<std::sync::Arc<BTreeMap<String, String>>
         return Ok(index.clone());
     }
     let index: Index = Arc::new(serde_json::from_reader(std::io::BufReader::new(file))?);
+    ensure!(!index.is_empty(), "Empty texture index");
     *cache = Some((path.to_owned(), time, meta.len(), index.clone()));
     Ok(index)
 }
 impl Mesh {
+    fn texture_stamp(path: &Path) -> Option<(u64, SystemTime)> {
+        let metadata = path.metadata().ok()?;
+        Some((metadata.len(), metadata.modified().ok()?))
+    }
+
+    fn track_texture(&mut self, path: &Path) {
+        self.texture_sources
+            .insert(path.to_owned(), Self::texture_stamp(path));
+    }
+
+    pub fn textures_current(&self) -> bool {
+        self.texture_sources
+            .iter()
+            .all(|(path, stamp)| Self::texture_stamp(path) == *stamp)
+    }
+
     pub fn load(path: &Path, requested: usize, texture_budget: usize) -> Result<Self> {
         Self::load_with_maps(path, requested, texture_budget, None, None)
     }
@@ -274,10 +331,7 @@ impl Mesh {
             .into_iter()
             .filter(|file| {
                 file.file_type().is_ok_and(|t| t.is_file())
-                    && file
-                        .path()
-                        .extension()
-                        .is_some_and(|s| s.eq_ignore_ascii_case("ytd"))
+                    && file.file_name().to_str().is_some_and(library_dictionary)
             })
             .collect();
         use rayon::prelude::*;
@@ -291,13 +345,32 @@ impl Mesh {
             .collect();
         let mut index = BTreeMap::new();
         for (name, names) in scanned {
-            for key in names {
+            // The names scan only reads metadata. Prove at least one dictionary can
+            // supply pixels before the caller replaces a working library.
+            if index.is_empty()
+                && !Resource::read_maps(&dir.join(&name), |_| true).is_ok_and(|dict| {
+                    dict.texture_names()
+                        .enumerate()
+                        .any(|(i, key)| !key.trim().is_empty() && dict.decode_map(i, 4).is_ok())
+                })
+            {
+                continue;
+            }
+            for key in names.into_iter().filter(|key| !key.trim().is_empty()) {
                 index.entry(key).or_insert_with(|| name.clone());
             }
         }
+        ensure!(
+            !index.is_empty(),
+            "No usable textures found in the imported dictionaries"
+        );
+        let bytes = serde_json::to_vec(&index)?;
+        ensure!(
+            bytes.len() as u64 <= MAX_LIBRARY_INDEX_BYTES,
+            "Texture index is too large"
+        );
         use std::io::Write;
-        std::fs::File::create_new(dir.join("textures.json"))?
-            .write_all(&serde_json::to_vec(&index)?)?;
+        std::fs::File::create_new(dir.join("textures.json"))?.write_all(&bytes)?;
         Ok(())
     }
     pub fn load_with_maps(
@@ -320,6 +393,7 @@ impl Mesh {
         // The shader group belongs to the drawable, shared by all of its LODs.
         mesh.materials = std::mem::take(&mut self.materials);
         mesh.textures = std::mem::take(&mut self.textures);
+        mesh.texture_sources = std::mem::take(&mut self.texture_sources);
         mesh.blocks = std::mem::take(&mut self.blocks);
         mesh.native_blocks = self.native_blocks;
         *self = mesh;
@@ -418,10 +492,14 @@ impl Mesh {
             }) {
                 break;
             }
-            if remaining < 64 || !visited.insert(file.clone()) || !file.is_file() {
+            if remaining < 64 || !visited.insert(file.clone()) {
                 continue;
             }
-            if let Ok(dict) = load_dictionary(&mesh, &file) {
+            // A missing higher-priority dictionary may appear while the viewer stays open.
+            mesh.track_texture(&file);
+            if file.is_file()
+                && let Ok(dict) = load_dictionary(&mesh, &file)
+            {
                 mesh.collect_maps(&dict, &mut remaining, max_side);
             }
         }
@@ -439,6 +517,7 @@ impl Mesh {
             && let Some(parent) = path.parent()
             && let Ok(entries) = parent.read_dir()
         {
+            mesh.track_texture(parent);
             let siblings = entries
                 .flatten()
                 .filter(|e| {
@@ -471,6 +550,7 @@ impl Mesh {
                     if visited.len() >= 20 || !visited.insert(file.clone()) {
                         continue;
                     }
+                    mesh.track_texture(file);
                     if let Ok(dict) = load_dictionary(&mesh, file) {
                         for (i, name) in dict.texture_names().enumerate() {
                             let key = name.to_ascii_lowercase();
@@ -488,16 +568,18 @@ impl Mesh {
             && wanted.keys().any(|k| !mesh.textures.contains_key(k))
         {
             // Only use simple dictionary filenames. A missing or stale index falls back to scanning.
-            if let Ok(index) = library_index(&dir.join("textures.json")) {
+            let index_path = dir.join("textures.json");
+            mesh.track_texture(&index_path);
+            if let Ok(index) = library_index(&index_path) {
                 for key in wanted.keys() {
                     if mesh.textures.contains_key(key) {
                         continue;
                     }
                     if let Some(name) = index.get(key)
-                        && name.ends_with(".ytd")
-                        && asset_name(name).is_ok()
+                        && library_dictionary(name)
                     {
                         let path = dir.join(name);
+                        mesh.track_texture(&path);
                         if visited.insert(path.clone())
                             && !path.is_symlink()
                             && let Ok(dict) = load_dictionary(&mesh, &path)
@@ -514,6 +596,7 @@ impl Mesh {
                     return Ok(mesh);
                 }
             }
+            mesh.track_texture(dir);
             let mut candidates = std::fs::read_dir(dir)?
                 .flatten()
                 .take(2048)
@@ -544,6 +627,7 @@ impl Mesh {
                 })
                 .collect();
             for p in matching {
+                mesh.track_texture(&p);
                 if let Ok(dict) = load_dictionary(&mesh, &p) {
                     mesh.collect_maps(&dict, &mut remaining, max_side);
                 }
@@ -683,10 +767,7 @@ impl Mesh {
                     "Invalid vertex stride"
                 );
                 let binding = b.word(model + 40)?;
-                let skin = !mesh.bones.is_empty()
-                    && (binding >> 8) & 255 == 1
-                    && flags & 6 == 6
-                    && stride >= 20;
+                let skin = !mesh.bones.is_empty() && (binding >> 8) & 255 == 1 && flags & 6 == 6;
                 let palette = if skin {
                     b.ptr(geometry + 104).ok()
                 } else {
@@ -810,11 +891,33 @@ impl Mesh {
             })
             .collect();
         let mut budget = 60_000_000usize;
+        // Native maps have no RGBA buffer. Decode each visible diffuse map once per frame.
+        let mut decoded = BTreeMap::new();
         for (id, part) in self.parts.iter().enumerate() {
             if hidden.contains(&id) {
                 continue;
             }
-            let texture = self.textures.get(&self.materials[part.material].maps[0]);
+            let key = &self.materials[part.material].maps[0];
+            let texture = self.textures.get(key);
+            if let Some(tex) = texture
+                && tex.pixels.is_empty()
+                && let std::collections::btree_map::Entry::Vacant(slot) = decoded.entry(key)
+            {
+                let blocks = self.blocks.get(key).context("Missing native texture")?;
+                slot.insert(blocks.decode_top(tex.width, tex.height)?);
+            }
+            let texture = decoded.get(key).or(texture);
+            if let Some(tex) = texture {
+                ensure!(
+                    tex.width > 0
+                        && tex.height > 0
+                        && tex
+                            .width
+                            .checked_mul(tex.height)
+                            .is_some_and(|n| n <= tex.pixels.len() / 4),
+                    "Invalid texture pixel buffer"
+                );
+            }
             for tri in &self.triangles[part.first..part.first + part.count] {
                 let [a, b, c] = tri.map(|i| points[i as usize]);
                 let bounds = |i: usize| {

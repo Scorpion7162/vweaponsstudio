@@ -13,6 +13,255 @@ fn weapon(name: &str) -> String {
     )
 }
 
+fn import_overlay(root: &std::path::Path, patch_first: bool) -> anyhow::Result<WeaponPackProject> {
+    let source = root.join("source");
+    fs::create_dir(&source)?;
+    let mut declarations = [
+        "data_file 'WEAPONINFO_FILE' 'base.meta'",
+        "data_file 'WEAPONINFO_FILE_PATCH' 'patch.meta'",
+    ];
+    if patch_first {
+        declarations.reverse();
+    }
+    fs::write(source.join("fxmanifest.lua"), declarations.join("\n"))?;
+    fs::write(source.join("base.meta"), weapon("WEAPON_TEST"))?;
+    fs::write(source.join("patch.meta"), weapon("WEAPON_TEST"))?;
+    WeaponPackProject::import(&source, &root.join("project"))
+}
+
+#[test]
+fn checked_autosave_can_reject_unchanged_and_staged_replacements() -> anyhow::Result<()> {
+    use sha2::{Digest, Sha256};
+    let temp = tempdir()?;
+    let folder = temp.path();
+    let project = WeaponPackProject::new("original");
+    project.save(folder)?;
+    let reject = || anyhow::bail!("external edit");
+    assert!(project.autosave_checked(folder, 0, reject).is_err());
+    let edit = WeaponPackProject::new("edited");
+    assert!(edit.autosave_checked(folder, 0, reject).is_err());
+    assert_eq!(WeaponPackProject::load(folder)?, project);
+
+    let external = WeaponPackProject::new("external");
+    let result = edit.autosave_checked(folder, 2, || {
+        anyhow::ensure!(
+            WeaponPackProject::load(folder)? == project,
+            "external edit during preparation"
+        );
+        external.save(folder)
+    });
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "external edit during preparation"
+    );
+    assert_eq!(WeaponPackProject::load(folder)?, external);
+    for changed in [true, false] {
+        let saved = edit.autosave_checked(folder, 2, || Ok(()))?;
+        let bytes = fs::read(folder.join("project.json"))?;
+        assert_eq!(saved, (changed, Sha256::digest(&bytes).into()));
+    }
+    Ok(())
+}
+
+#[test]
+fn broken_source_layout_is_rejected_before_load_or_removal() -> anyhow::Result<()> {
+    let temp = tempdir()?;
+    let mut project = import_overlay(temp.path(), true)?;
+    project.metadata.clear();
+    let before = project.clone();
+    let path = temp.path().join("broken.json");
+    fs::write(&path, serde_json::to_vec(&project)?)?;
+    assert!(WeaponPackProject::load_manifest(&path).is_err());
+    assert!(project.remove_weapon(0).is_err());
+    assert_eq!(project, before);
+    Ok(())
+}
+
+#[test]
+fn inventory_and_guide_prefer_the_add_on_in_either_manifest_order() -> anyhow::Result<()> {
+    for patch_first in [false, true] {
+        let temp = tempdir()?;
+        let mut project = import_overlay(temp.path(), patch_first)?;
+        let guide = project.build(
+            &temp.path().join("project"),
+            &temp.path().join("pack"),
+            BuildOptions {
+                ox_inventory: true,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(
+            guide
+                .inventory_entries
+                .unwrap()
+                .matches("['WEAPON_TEST']")
+                .count(),
+            1
+        );
+        assert!(guide.instructions.contains("WEAPON_TEST` (add-on)"));
+        assert!(!guide.instructions.contains("base override"));
+        project.remove_weapon(usize::from(patch_first))?;
+        assert!(!project.preview_files()?.contains_key("cl_weaponnames.lua"));
+        project.save(&temp.path().join("project"))?;
+        assert_eq!(
+            WeaponPackProject::load(&temp.path().join("project"))?,
+            project
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn manifest_honours_lua_long_comment_and_string_levels() -> anyhow::Result<()> {
+    let temp = tempdir()?;
+    let source = temp.path().join("source");
+    fs::create_dir(&source)?;
+    fs::write(
+        source.join("fxmanifest.lua"),
+        r#"
+        --[=[ comment containing ]]
+        data_file 'WEAPONINFO_FILE' 'missing.meta'
+        ]=]
+        description [==[ ignored ]=]
+        data_file 'WEAPONINFO_FILE' 'also-missing.meta'
+        ]==]
+        data_file([=[WEAPONINFO_FILE]=], [==[real.meta]==])
+    "#,
+    )?;
+    fs::write(source.join("real.meta"), weapon("WEAPON_REAL"))?;
+    let project = WeaponPackProject::import(&source, &temp.path().join("project"))?;
+    assert_eq!(project.weapons[0].info.field("Name"), "WEAPON_REAL");
+    Ok(())
+}
+
+#[test]
+fn removing_melee_weapons_prunes_only_their_generated_personalities() -> anyhow::Result<()> {
+    use vweapons_core::{Archetype, BaseWeapon};
+    let mut project = WeaponPackProject::new("Melee");
+    project.add_base_weapon(
+        "WEAPON_FIRST",
+        Archetype::Melee,
+        Some(BaseWeapon::Bat),
+        "bat",
+        vec![],
+    )?;
+    project.add_base_weapon(
+        "WEAPON_SECOND",
+        Archetype::Melee,
+        Some(BaseWeapon::Crowbar),
+        "crowbar",
+        vec![],
+    )?;
+    let mut patch = project.weapons[0].clone();
+    patch.template = None;
+    patch.base_weapon = None;
+    patch.patch = true;
+    project.weapons.push(patch);
+    project.remove_weapon(0)?;
+    let path = "meta/pedpersonality/pedpersonality.meta";
+    assert!(project.compile()?[path].contains("WEAPON_FIRST"));
+    project.remove_weapon(1)?;
+    let compiled = project.compile()?;
+    assert!(!compiled[path].contains("WEAPON_FIRST"));
+    assert!(compiled[path].contains("WEAPON_SECOND"));
+    project.remove_weapon(0)?;
+    assert!(!project.compile()?.contains_key(path));
+    Ok(())
+}
+
+#[test]
+fn duplicate_labels_and_default_preview_match_folder_export() -> anyhow::Result<()> {
+    let temp = tempdir()?;
+    let mut project = WeaponPackProject::new("Names");
+    project.add_preset_weapon(
+        "WEAPON_DEMO",
+        vweapons_core::Archetype::Pistol,
+        "demo",
+        vec![],
+    )?;
+    let copy = project.duplicate_weapon(0)?;
+    assert_eq!(
+        project.weapons[copy].info.field("HumanNameHash"),
+        "WEAPON_DEMO_COPY_1"
+    );
+    let output = temp.path().join("pack");
+    project.build(temp.path(), &output, Default::default())?;
+    let preview = project.preview_files()?;
+    assert_eq!(
+        preview["cl_weaponnames.lua"]
+            .matches("AddTextEntry")
+            .count(),
+        2
+    );
+    assert!(preview["fxmanifest.lua"].contains("client_script 'cl_weaponnames.lua'"));
+    assert!(!preview.contains_key("INSTALL.md"));
+    assert!(!project.compile()?.contains_key("cl_weaponnames.lua"));
+    for (name, body) in preview {
+        assert_eq!(body, fs::read_to_string(output.join(name))?);
+    }
+    project.weapons[0]
+        .info
+        .children
+        .iter_mut()
+        .find(|field| field.tag == "HumanNameHash")
+        .unwrap()
+        .text = "WT_LOCAL".into();
+    let localized = project.duplicate_weapon(0)?;
+    assert_eq!(
+        project.weapons[localized].info.field("HumanNameHash"),
+        "WT_LOCAL"
+    );
+    Ok(())
+}
+
+#[test]
+fn rename_repairs_missing_name_without_rewriting_empty_references() -> anyhow::Result<()> {
+    let mut project = WeaponPackProject::new("Nameless");
+    let xml = weapon("")
+        .replace("<Name></Name>", "")
+        .replace("<Model>", "<Model key=\"\">");
+    project.add_metadata(MetaFile::detect(&xml)?);
+    let metadata = project.metadata.clone();
+    project.rename_weapon(0, "WEAPON_FIXED")?;
+    let info = &project.weapons[0].info;
+    assert_eq!(info.field("Name"), "WEAPON_FIXED");
+    assert_eq!(info.child("Model").unwrap().attr("key"), Some(""));
+    assert_eq!(metadata, project.metadata);
+    Ok(())
+}
+
+#[test]
+fn generic_utility_uses_a_finite_shot_interval() -> anyhow::Result<()> {
+    let mut project = WeaponPackProject::new("Utility");
+    project.add_preset_weapon(
+        "WEAPON_TOOL",
+        vweapons_core::Archetype::Utility,
+        "tool",
+        vec![],
+    )?;
+    let interval = project.weapons[0]
+        .info
+        .child("TimeBetweenShots")
+        .unwrap()
+        .attr("value")
+        .unwrap();
+    assert!(interval.parse::<f64>()?.is_finite());
+    Ok(())
+}
+
+#[test]
+fn texture_warning_ignores_high_detail_models_regardless_of_case() -> anyhow::Result<()> {
+    let temp = tempdir()?;
+    let mut project = WeaponPackProject::new("Models");
+    project.assets = ["a_HI.ydr", "b+Hi.YDR", "c_hi.ydr", "regular.ydr"]
+        .map(String::from)
+        .into();
+    let warnings = project.validation_warnings(temp.path());
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("regular.ydr"));
+    Ok(())
+}
+
 #[test]
 fn builds_and_edits_template_weapons() -> anyhow::Result<()> {
     let temp = tempdir()?;
@@ -311,8 +560,6 @@ fn imports_external_nested_resource() -> anyhow::Result<()> {
             "Recent project lookup median: full load {:?}, summary {:?}",
             full[3], summary[3]
         );
-    }
-    if std::env::var_os("VWEAPONS_RESOURCE_TEST").is_some() {
         let warnings = project.validation_warnings(&project_folder);
         eprintln!(
             "Texture checks: {} confirmed without embedded textures, {} could not be inspected",
@@ -419,7 +666,6 @@ fn ball_preset_builds_as_an_add_on_throwable() -> anyhow::Result<()> {
             .contains("label = 'Lump of Coal',\n        weight = 150,\n        throwable = true,")
     );
     assert!(!entries.contains("ammoname"));
-    assert!(entries.contains("throwable = true"));
     assert!(!entries.contains("return {"));
     assert!(
         details
@@ -453,38 +699,25 @@ fn named_presets_keep_their_starting_values() -> anyhow::Result<()> {
     let pistol = &project.weapons[0].info;
     let bat = &project.weapons[1].info;
     assert_eq!(pistol.field("Audio"), "AUDIO_ITEM_PISTOL50");
-    for (field, expected) in [
-        ("Damage", 51.),
-        ("ClipSize", 9.),
-        ("TimeBetweenShots", 0.52),
-        ("AccuracySpread", 1.),
+    assert_eq!(bat.field("FireType"), "MELEE");
+    for (weapon, field, expected) in [
+        (pistol, "Damage", 51.),
+        (pistol, "ClipSize", 9.),
+        (pistol, "TimeBetweenShots", 0.52),
+        (pistol, "AccuracySpread", 1.),
+        (bat, "Damage", 0.),
+        (bat, "ForceHitPed", 150.),
+        (bat, "NetworkPlayerDamageModifier", 1.),
     ] {
         assert_eq!(
-            pistol.child(field).unwrap().attributes[0]
+            weapon.child(field).unwrap().attributes[0]
                 .1
                 .parse::<f64>()?,
-            expected
+            expected,
+            "{} {field}",
+            weapon.field("Name")
         );
     }
-    assert_eq!(bat.field("FireType"), "MELEE");
-    assert_eq!(
-        bat.child("Damage").unwrap().attributes[0]
-            .1
-            .parse::<f64>()?,
-        0.
-    );
-    assert_eq!(
-        bat.child("ForceHitPed").unwrap().attributes[0]
-            .1
-            .parse::<f64>()?,
-        150.
-    );
-    assert_eq!(
-        bat.child("NetworkPlayerDamageModifier").unwrap().attributes[0]
-            .1
-            .parse::<f64>()?,
-        1.
-    );
     project.weapons[0]
         .info
         .children
@@ -725,7 +958,18 @@ fn component_picker_presets_export_matching_weapon_bones() -> anyhow::Result<()>
 
     let mut project = WeaponPackProject::new("components");
     project.add_preset_weapon("WEAPON_DEMO", Archetype::Rifle, "demo", vec![])?;
-    for (index, kind) in ComponentKind::ALL.into_iter().enumerate() {
+    let mounts = [
+        (ComponentKind::Magazine, "WAPClip"),
+        (ComponentKind::Scope, "WAPScop"),
+        (ComponentKind::SecondaryScope, "WAPScop_2"),
+        (ComponentKind::Suppressor, "WAPSupp"),
+        (ComponentKind::MuzzleBrake, "WAPSupp"),
+        (ComponentKind::Grip, "WAPGrip"),
+        (ComponentKind::Flashlight, "WAPFlsh"),
+        (ComponentKind::Barrel, "WAPBarrel"),
+    ];
+    for (index, (kind, bone)) in mounts.into_iter().enumerate() {
+        assert!(ComponentKind::ALL.contains(&kind));
         let model = format!("component_{index}.ydr");
         project.assets.insert(model.clone());
         let name = project.link_component(0, kind, &model)?;
@@ -735,8 +979,8 @@ fn component_picker_presets_export_matching_weapon_bones() -> anyhow::Result<()>
         let point = points
             .children
             .iter()
-            .find(|point| point.field("AttachBone") == kind.weapon_bone())
-            .unwrap();
+            .find(|point| point.field("AttachBone") == bone)
+            .unwrap_or_else(|| panic!("Missing {bone} for {kind:?}"));
         let references = &point.child("Components").unwrap().children;
         let reference = references
             .iter()

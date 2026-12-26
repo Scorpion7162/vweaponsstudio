@@ -19,7 +19,6 @@ impl Editor {
             })
             .child(match label {
                 "↗ Asset folder" => "Asset folder",
-                "◇ CodeWalker" => "CodeWalker",
                 "＋ Metadata" => "Metadata",
                 "＋ Assets" => "Assets",
                 _ => label,
@@ -31,10 +30,8 @@ impl Editor {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.dialogs.menu = None;
                 let result = if this.busy
-                    && !matches!(
-                        label,
-                        "Save" | "● Save" | "Save project" | "Selected XML" | "fxmanifest.lua"
-                    ) {
+                    && !matches!(label, "Save" | "● Save" | "Save project" | "fxmanifest.lua")
+                {
                     Err(anyhow::anyhow!("Wait for the current project operation"))
                 } else {
                     command(this)
@@ -47,17 +44,10 @@ impl Editor {
         &self,
         menu: Menu,
         label: &'static str,
-        accent: bool,
+        glyph: &'static str,
         cx: &mut Context<Self>,
     ) -> Div {
-        let glyph = match menu {
-            Menu::File | Menu::Import | Menu::Resources => "folder",
-            Menu::Edit => "edit",
-            Menu::Preview => "code",
-            Menu::Export | Menu::ExportFinished | Menu::ExportGuide => "build",
-            Menu::Help => "help",
-            Menu::YtdConfirmation => "refresh",
-        };
+        let accent = menu == Menu::Export;
         let item = bare_control(label, "")
             .gap_2()
             .child(icon(glyph).when(accent, |icon| icon.text_color(rgb(theme_color(CANVAS)))))
@@ -74,7 +64,7 @@ impl Editor {
                 Some(menu)
             };
             if this.dialogs.menu == Some(Menu::Export) {
-                this.refresh_diagnostics();
+                this.refresh_pending = true;
                 this.start_job(cx);
             }
             cx.notify();
@@ -171,8 +161,7 @@ impl Editor {
                     control("focus-filter", format!("Search project   {SHORTCUT_KEY}+F")).on_click(
                         cx.listener(|this, _, window, cx| {
                             this.dialogs.menu = None;
-                            this.search_input(window,cx);
-                            cx.notify();
+                            this.search_input(window, cx);
                         }),
                     ),
                 )
@@ -198,7 +187,8 @@ impl Editor {
                 ))
                 .child(self.updates.message.clone())
                 .child(control("check-updates","Check for updates").on_click(cx.listener(|this,_,_,cx|this.check_updates(cx,true))))
-                .child(Self::action("Commands · Ctrl+K",Self::open_commands,cx))
+                .child(Self::action("Commands", Self::open_commands, cx)
+                    .child(format!("· {SHORTCUT_KEY}+K")))
 .child(Self::action("Open diagnostics folder",|e|{
                     let path=diagnostics::startup_log_path();
                     e.status=display_path(&path);
@@ -249,6 +239,7 @@ impl Editor {
                                 this.dialogs.menu=None;
                                 if let Some(v)=this.viewer(){v.expanded=false;}
                                 this.panes.toggle(side);
+                                this.persist_layout(cx);
                                 cx.notify();
                             })));
                     }
@@ -257,11 +248,12 @@ impl Editor {
                         if let Some(v)=this.viewer(){v.expanded=false;}
                         this.panes=Panes::default();
                         this.open_sections=Section::defaults();
+                        this.persist_layout(cx);
                         cx.notify();
                     }))).child(div().my_1().h(px(1.)).bg(rgb(theme_color(LINE))))
                 })
                 .child(Self::action("Validate project", |this| {
-                    this.refresh_diagnostics();
+                    this.refresh_pending = true;
                     this.show(Drawer::Validation);
                     Ok(())
                 }, cx))
@@ -370,18 +362,23 @@ impl Editor {
             });
         if self.project.is_some() {
             bar = bar
-                .child(self.menu_button(Menu::File, "File", false, cx))
-                .child(self.menu_button(Menu::Preview, "View", false, cx));
-            for (redo, label, symbol, tip) in [
-                (false, "Undo", "↶", "Undo project change · Ctrl+Z"),
-                (true, "Redo", "↷", "Redo project change · Ctrl+Y"),
-            ] {
+                .child(self.menu_button(Menu::File, "File", "folder", cx))
+                .child(self.menu_button(Menu::Preview, "View", "code", cx));
+            for (redo, label, symbol, key) in [(false, "Undo", "↶", "Z"), (true, "Redo", "↷", "Y")]
+            {
                 let enabled = !self.transferring
                     && self.weapon_draft.is_none()
                     && self.history.available(redo);
                 bar = bar.child(
                     bare_control(label, if compact { symbol } else { label })
-                        .tooltip(move |_, cx| cx.new(|_| FullValueTooltip(tip.into())).into())
+                        .tooltip(move |_, cx| {
+                            cx.new(|_| {
+                                FullValueTooltip(format!(
+                                    "{label} project change · {SHORTCUT_KEY}+{key}"
+                                ))
+                            })
+                            .into()
+                        })
                         .when(!enabled, |d| d.opacity(0.38).cursor_default())
                         .when(enabled, |d| {
                             d.on_click(cx.listener(move |this, _, _, cx| {
@@ -422,8 +419,6 @@ impl Editor {
                 );
             }
             bar = bar.child(modes).child(divider());
-        }
-        if self.project.is_some() {
             bar = bar.child(Self::action(
                 if self.has_dirty_fields() {
                     "● Save"
@@ -456,7 +451,7 @@ impl Editor {
             bar = bar.child(self.menu_button(
                 Menu::Export,
                 if compact { "Export" } else { "Export Resource" },
-                true,
+                "build",
                 cx,
             ));
         }

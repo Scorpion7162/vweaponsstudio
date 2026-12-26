@@ -47,6 +47,8 @@ pub fn sample_pose(frames: &[Pose], elapsed: std::time::Duration) -> Pose {
 pub struct Options {
     pub pose: Pose,
     pub dictionary: Option<String>,
+    /// Bump after a texture edit, even if the filesystem reused the previous timestamp.
+    pub texture_revision: u64,
     pub library: Option<PathBuf>,
     pub yaw: f32,
     pub pitch: f32,
@@ -78,6 +80,7 @@ impl Default for Options {
         Self {
             pose: vec![],
             dictionary: None,
+            texture_revision: 0,
             library: None,
             yaw: 0.,
             pitch: 0.2,
@@ -105,6 +108,27 @@ impl Default for Options {
         }
     }
 }
+impl Options {
+    fn requested_lod(&self) -> usize {
+        self.lod.unwrap_or(if self.zoom < 0.45 {
+            3
+        } else if self.zoom < 0.65 {
+            2
+        } else if self.zoom < 0.9 {
+            1
+        } else {
+            0
+        })
+    }
+
+    pub fn resolved_lod(&self, available: &[usize]) -> Option<usize> {
+        let requested = self.requested_lod();
+        available
+            .iter()
+            .copied()
+            .min_by_key(|i| i.abs_diff(requested))
+    }
+}
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Report {
     #[serde(default)]
@@ -129,8 +153,8 @@ struct SceneKey {
     bytes: u64,
     modified: Option<std::time::SystemTime>,
     budget_mb: usize,
-    max_side: usize,
     dictionary: Option<String>,
+    texture_revision: u64,
     library: Option<PathBuf>,
 }
 impl SceneKey {
@@ -141,7 +165,8 @@ impl SceneKey {
             self.budget_mb * 1024 * 1024 / 2,
             self.dictionary.as_deref(),
             self.library.as_deref(),
-            self.max_side,
+            // Keep the texture tier stable across zoom, viewport resize, playback, and export strips.
+            if self.budget_mb >= 256 { 4096 } else { 2048 },
             native,
         )
     }
@@ -153,7 +178,7 @@ pub struct Engine {
     gpu: Option<gpu::Gpu>,
 }
 enum Readback {
-    Mapped(wgpu::Buffer, usize),
+    Mapped(wgpu::Buffer, usize, u64),
     Cpu(Vec<u8>),
 }
 // Transmit only the non-uniform span of each row. The editor reconstructs
@@ -179,15 +204,10 @@ fn send_rows(data: &[u8], stride: usize, width: usize, out: &mut impl Write) -> 
         let pixels = &row[..width * 4];
         let bg = pixels.as_chunks::<4>().0[0];
         let block = [bg; 32];
-        let same = |chunk: &&[u8]| *chunk == block.as_flattened();
-        let left = pixels
-            .as_chunks::<128>()
-            .0
-            .iter()
-            .take_while(|chunk| chunk.as_slice() == block.as_flattened())
-            .count()
-            * 128;
-        let right = pixels.len() - pixels[left..].rchunks_exact(128).take_while(same).count() * 128;
+        let same = |chunk: &&[u8; 128]| chunk.as_slice() == block.as_flattened();
+        let left = pixels.as_chunks().0.iter().take_while(same).count() * 128;
+        let (_, tail) = pixels[left..].as_rchunks();
+        let right = pixels.len() - tail.iter().rev().take_while(same).count() * 128;
         writer.write_all(&bg)?;
         writer.write_all(&((left / 4) as u16).to_le_bytes())?;
         writer.write_all(&((right / 4) as u16).to_le_bytes())?;
@@ -200,16 +220,19 @@ impl Readback {
     fn send_frame(&self, width: usize, out: &mut impl Write) -> Result<()> {
         match self {
             Self::Cpu(bytes) => send_rows(bytes, width * 4, width, out),
-            Self::Mapped(buffer, stride) => {
-                send_rows(&buffer.slice(..).get_mapped_range(), *stride, width, out)
-            }
+            Self::Mapped(buffer, stride, size) => send_rows(
+                &buffer.slice(..*size).get_mapped_range(),
+                *stride,
+                width,
+                out,
+            ),
         }
     }
     fn write(&self, width: usize, out: &mut impl Write) -> Result<()> {
         match self {
             Self::Cpu(bytes) => out.write_all(bytes)?,
-            Self::Mapped(buffer, stride) => {
-                let bytes = buffer.slice(..).get_mapped_range();
+            Self::Mapped(buffer, stride, size) => {
+                let bytes = buffer.slice(..*size).get_mapped_range();
                 if width * 4 == *stride {
                     out.write_all(&bytes)?;
                 } else {
@@ -226,7 +249,7 @@ impl Readback {
 }
 impl Drop for Readback {
     fn drop(&mut self) {
-        if let Self::Mapped(buffer, _) = self {
+        if let Self::Mapped(buffer, ..) = self {
             buffer.unmap();
         }
     }
@@ -266,15 +289,7 @@ impl Engine {
                 "Invalid export strip"
             );
         }
-        let lod = o.lod.unwrap_or(if o.zoom < 0.45 {
-            3
-        } else if o.zoom < 0.65 {
-            2
-        } else if o.zoom < 0.9 {
-            1
-        } else {
-            0
-        });
+        let lod = o.requested_lod();
         ensure!(
             lod < 4 && o.hidden.len() <= 2048 && o.pose.len() <= 3072,
             "Invalid detail or visibility selection"
@@ -286,15 +301,15 @@ impl Engine {
             bytes: source.len(),
             modified: source.modified().ok(),
             budget_mb: o.mb,
-            // Keep the texture tier stable across zoom, viewport resize, playback, and export strips.
-            max_side: if o.mb >= 256 { 4096 } else { 2048 },
             dictionary: o.dictionary.clone(),
+            texture_revision: o.texture_revision,
             library: o.library.clone(),
         };
         if let Some((old, m)) = &mut self.scene
             && old == &key
+            && m.textures_current()
         {
-            if m.available.iter().min_by_key(|i| i.abs_diff(lod)) != Some(&m.lod) {
+            if o.resolved_lod(&m.available) != Some(m.lod) {
                 m.switch_lod(&key.path, lod)?;
                 self.reported = false;
             }
@@ -352,11 +367,7 @@ impl Engine {
         };
         if !o.cpu {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<_> {
-                if self
-                    .gpu
-                    .as_ref()
-                    .is_none_or(|g| (g.color == wgpu::TextureFormat::Bgra8UnormSrgb) != o.bgra)
-                {
+                if new_gpu {
                     self.gpu = Some(gpu::Gpu::new(o.bgra)?);
                 }
                 let gpu = self.gpu.as_mut().unwrap();
@@ -614,6 +625,7 @@ fn frame_transport_preserves_padding_and_edges() -> Result<()> {
         let mut wire = Vec::new();
         send_rows(&data, stride, width, &mut wire)?;
         let decoded = read_frame(&mut wire.as_slice(), width, 3)?;
+        assert_eq!(decoded.len(), width * 3 * 4);
         for (a, b) in decoded
             .chunks_exact(width * 4)
             .zip(data.chunks_exact(stride))

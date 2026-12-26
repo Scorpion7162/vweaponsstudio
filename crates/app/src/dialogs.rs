@@ -18,24 +18,14 @@ struct Sender {
     thread: u32,
 }
 impl Sender {
-    fn wake(&self) -> bool {
+    fn post(&self, message: u32) -> windows::core::Result<()> {
         // SAFETY: the worker has created its message queue. No pointers cross threads.
-        unsafe {
-            PostThreadMessageW(self.thread, WM_APP, Default::default(), Default::default()).is_ok()
-        }
+        unsafe { PostThreadMessageW(self.thread, message, Default::default(), Default::default()) }
     }
 }
 impl Drop for Sender {
     fn drop(&mut self) {
-        // SAFETY: send a private shutdown message only to this apartment.
-        unsafe {
-            let _ = PostThreadMessageW(
-                self.thread,
-                WM_APP + 1,
-                Default::default(),
-                Default::default(),
-            );
-        }
+        let _ = self.post(WM_APP + 1);
     }
 }
 type Request = (Job, mpsc::Sender<Result<JobResult>>);
@@ -68,7 +58,7 @@ impl DialogWorker {
             let (reply, result) = mpsc::channel();
             if let Some(send) = slot.as_ref()
                 && send.requests.send((Box::new(task), reply)).is_ok()
-                && send.wake()
+                && send.post(WM_APP).is_ok()
                 && let Ok(outcome) = result.recv()
             {
                 return outcome;
@@ -131,7 +121,7 @@ fn run(requests: mpsc::Receiver<Request>, ready: mpsc::Sender<Result<u32>>) {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod dialog_tests {
     use super::{DialogWorker, JobResult};
 

@@ -110,18 +110,33 @@ mod tests {
     fn radiance_probe_is_bounded_and_preserves_highlights() -> anyhow::Result<()> {
         let folder = tempfile::tempdir()?;
         let path = folder.path().join("studio.hdr");
-        let header = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n";
-        let mut bytes = header.to_vec();
-        bytes.extend_from_slice(b"-Y 32 +X 64\n");
-        bytes.extend_from_slice(&[128, 64, 32, 130].repeat(32 * 64));
-        std::fs::write(&path, bytes)?;
+        let write_hdr = |w, h, pixels| {
+            let mut bytes =
+                format!("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y {h} +X {w}\n").into_bytes();
+            bytes.extend_from_slice(&[128, 64, 32, 130].repeat(pixels));
+            std::fs::write(&path, bytes)
+        };
+        write_hdr(64, 32, 64 * 32)?;
         let probe = super::decode(&path)?;
         assert_eq!(probe[0], [2., 1., 0.5, 1.]);
         assert!(probe[1..].iter().flatten().all(|c| c.abs() < 0.01));
-        for dims in ["-Y 1 +X 1\n", "-Y 4096 +X 8192\n", "-Y 32 +X 64\n"] {
-            std::fs::write(&path, [header.as_slice(), dims.as_bytes()].concat())?;
-            assert!(super::decode(&path).is_err());
+        for (w, h, pixels) in [
+            (1, 1, 1),
+            (64, 16, 64 * 16),
+            (65, 32, 65 * 32),
+            (8192, 4096, 0),
+        ] {
+            write_hdr(w, h, pixels)?;
+            assert_eq!(
+                super::decode(&path).unwrap_err().to_string(),
+                "Use a 2:1 Radiance HDR panorama up to 4096 × 2048"
+            );
         }
+        write_hdr(64, 32, 0)?;
+        assert!(matches!(
+            super::decode(&path).unwrap_err().downcast_ref::<image::ImageError>(),
+            Some(image::ImageError::IoError(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
         Ok(())
     }
 }

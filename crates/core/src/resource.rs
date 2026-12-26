@@ -1,9 +1,10 @@
+use crate::builder::{text, value};
 use crate::{ComponentEntry, Node, WeaponEntry, WeaponPackProject, asset_name};
 use anyhow::{Context, Result, bail, ensure};
 use globset::{GlobBuilder, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     path::Path,
 };
@@ -31,10 +32,6 @@ impl MetaKind {
 
     fn directory(self) -> &'static str {
         self.schema().0.trim_end_matches(".meta")
-    }
-
-    fn export_path(self) -> String {
-        format!("meta/{}/{}", self.directory(), self.schema().0)
     }
 
     fn schema(self) -> (&'static str, &'static str, &'static str) {
@@ -186,12 +183,7 @@ impl WeaponEntry {
         let ammo = self
             .info
             .child("AmmoInfo")
-            .map(|node| {
-                node.attributes
-                    .iter()
-                    .find(|(key, _)| key == "ref")
-                    .map_or(node.text.as_str(), |(_, value)| value)
-            })
+            .map(|node| node.attr("ref").unwrap_or(&node.text))
             .unwrap_or_default()
             .to_ascii_uppercase();
         match ammo.as_str() {
@@ -313,6 +305,28 @@ pub(crate) fn export_resource_name(destination: &Path, zip: bool) -> Result<&str
     Ok(name)
 }
 
+#[derive(Default)]
+struct MergeIndex {
+    tags: HashMap<String, usize>,
+    keys: HashMap<String, usize>,
+    names: HashMap<String, usize>,
+}
+
+impl MergeIndex {
+    fn insert(&mut self, node: &Node, index: usize, named_mode: bool) {
+        if node.tag != "Item" {
+            self.tags.entry(node.tag.clone()).or_insert(index);
+        } else if let Some(key) = node.attr("key") {
+            self.keys.entry(key.to_owned()).or_insert(index);
+        } else if named_mode {
+            let name = node.field("Name");
+            if !name.is_empty() {
+                self.names.entry(name.to_owned()).or_insert(index);
+            }
+        }
+    }
+}
+
 // Merge keyed containers by identity, and preserve list order at the first occurrence.
 fn merge(target: &mut Node, incoming: Node, path: &str) -> Result<()> {
     ensure!(
@@ -351,30 +365,19 @@ fn merge(target: &mut Node, incoming: Node, path: &str) -> Result<()> {
         }
         return Ok(());
     }
-    let mut tag_index = std::collections::HashMap::<String, usize>::new();
-    let mut key_index = std::collections::HashMap::<String, usize>::new();
-    let mut name_index = std::collections::HashMap::<String, usize>::new();
+    let mut index = MergeIndex::default();
     if use_index {
         for (idx, node) in target.children.iter().enumerate() {
-            if node.tag != "Item" {
-                tag_index.entry(node.tag.clone()).or_insert(idx);
-            } else if let Some(key) = node.attr("key") {
-                key_index.entry(key.to_owned()).or_insert(idx);
-            } else if named_mode {
-                let name = node.field("Name");
-                if !name.is_empty() {
-                    name_index.entry(name.to_owned()).or_insert(idx);
-                }
-            }
+            index.insert(node, idx, named_mode);
         }
     }
     for child in incoming.children {
         let existing_idx = if use_index && child.tag != "Item" {
-            tag_index.get(&child.tag).copied()
+            index.tags.get(&child.tag).copied()
         } else if use_index && let Some(key) = child.attr("key") {
-            key_index.get(key).copied()
+            index.keys.get(key).copied()
         } else if use_index && named_mode && !child.field("Name").is_empty() {
-            name_index.get(child.field("Name")).copied()
+            index.names.get(child.field("Name")).copied()
         } else {
             target.children.iter().position(|node| {
                 if node.tag != child.tag {
@@ -409,18 +412,8 @@ fn merge(target: &mut Node, incoming: Node, path: &str) -> Result<()> {
             let child_path = format!("{path}/{}", child.tag);
             merge(&mut target.children[idx], child, &child_path)?;
         } else if !target.children.contains(&child) {
-            let new_idx = target.children.len();
             if use_index {
-                if child.tag != "Item" {
-                    tag_index.entry(child.tag.clone()).or_insert(new_idx);
-                } else if let Some(key) = child.attr("key") {
-                    key_index.entry(key.to_owned()).or_insert(new_idx);
-                } else if named_mode {
-                    let name = child.field("Name");
-                    if !name.is_empty() {
-                        name_index.entry(name.to_owned()).or_insert(new_idx);
-                    }
-                }
+                index.insert(&child, target.children.len(), named_mode);
             }
             target.children.push(child);
         }
@@ -754,16 +747,6 @@ impl WeaponPackProject {
             .and_then(|value| value.parse::<u16>().ok())
             .filter(|&value| value > 0)
             .unwrap_or(1);
-        let text = |tag, value: &str| {
-            let mut node = Node::new(tag);
-            node.text = value.to_owned();
-            node
-        };
-        let attribute = |tag, key: &str, value: &str| {
-            let mut node = Node::new(tag);
-            node.attributes.push((key.into(), value.into()));
-            node
-        };
         let mut component = kind.preset();
         component.children.insert(0, text("Model", model));
         component.children.insert(0, text("Name", &name));
@@ -797,14 +780,9 @@ impl WeaponPackProject {
                 points.len() - 1
             });
         let mut reference = Node::new("Item");
-        reference.children.extend([
-            text("Name", &name),
-            attribute(
-                "Default",
-                "value",
-                if is_default { "true" } else { "false" },
-            ),
-        ]);
+        reference
+            .children
+            .extend([text("Name", &name), value("Default", is_default)]);
         list(&mut points[point], "Components").push(reference);
         Ok(name)
     }
@@ -917,18 +895,43 @@ impl WeaponPackProject {
         self.metadata.push(file);
     }
 
+    pub(crate) fn validate_source_layout(&self) -> Result<()> {
+        let Some(layout) = &self.source_layout else {
+            return Ok(());
+        };
+        ensure!(
+            layout.len() <= self.metadata.len(),
+            "Invalid imported metadata layout"
+        );
+        let (mut weapon_end, mut component_end) = (0, 0);
+        for file in layout {
+            ensure!(
+                file.weapons.start == weapon_end
+                    && file.weapons.end <= self.weapons.len()
+                    && file.weapons.end.checked_sub(weapon_end)
+                        == Some(file.weapon_positions.len()),
+                "Invalid source weapon positions"
+            );
+            ensure!(
+                file.components.start == component_end
+                    && file.components.end <= self.components.len()
+                    && file.components.end.checked_sub(component_end)
+                        == Some(file.component_positions.len()),
+                "Invalid source component positions"
+            );
+            weapon_end = file.weapons.end;
+            component_end = file.components.end;
+        }
+        Ok(())
+    }
+
     pub fn remove_weapon(&mut self, index: usize) -> Result<()> {
         ensure!(
             index < self.weapons.len(),
             "Weapon is no longer in this project"
         );
+        self.validate_source_layout()?;
         if let Some(layout) = &mut self.source_layout {
-            ensure!(
-                layout
-                    .iter()
-                    .all(|file| file.weapons.len() == file.weapon_positions.len()),
-                "Invalid source weapon positions"
-            );
             for file in layout {
                 if file.weapons.contains(&index) {
                     let (group, position) =
@@ -955,6 +958,18 @@ impl WeaponPackProject {
             .any(|entry| entry.info.field("Name").eq_ignore_ascii_case(name))
         {
             let generated_start = self.source_layout.as_ref().map_or(0, Vec::len);
+            // Only remove the exact standalone block our builder generated. Other
+            // personality files may contain shared or hand-edited movement modes.
+            // The last reference may be an imported patch without a base weapon.
+            for base in [crate::BaseWeapon::Bat, crate::BaseWeapon::Crowbar] {
+                if let Some(personality) = Self::melee_personality(name, base)
+                    && let Some(offset) = self.metadata[generated_start..]
+                        .iter()
+                        .rposition(|file| *file == personality)
+                {
+                    self.metadata.remove(generated_start + offset);
+                }
+            }
             for file in &mut self.metadata[generated_start..] {
                 if file.kind == MetaKind::Animations
                     && let Some(sets) = file
@@ -1148,9 +1163,9 @@ impl WeaponPackProject {
         let mut output = BTreeMap::new();
         for (kind, root) in Self::merged_documents(&self.metadata, &self.weapons, &self.components)?
         {
-            metadata_group(&mut manifest_groups, kind);
+            let directory = metadata_group(&mut manifest_groups, kind);
             output.insert(
-                kind.export_path(),
+                format!("{directory}/{}", kind.schema().0),
                 merged_xml(kind, &root, &self.weapons, &self.components)?,
             );
         }
@@ -1171,10 +1186,14 @@ impl WeaponPackProject {
         for asset in &self.assets {
             if let Some((stem, extension)) = asset.rsplit_once('.')
                 && extension.eq_ignore_ascii_case("ydr")
-                && !stem.ends_with("_hi")
-                && !stem.ends_with("+hi")
-                && !texture_stems.contains(&stem.to_ascii_lowercase())
             {
+                let lower = stem.to_ascii_lowercase();
+                if lower.ends_with("_hi")
+                    || lower.ends_with("+hi")
+                    || texture_stems.contains(&lower)
+                {
+                    continue;
+                }
                 if asset_name(asset).is_err() {
                     warnings.push(format!("Invalid model filename {asset}."));
                     continue;
@@ -1240,10 +1259,7 @@ impl WeaponPackProject {
     ) -> Result<ExportGuide> {
         use std::io::Write;
         ensure!(!destination.exists(), "Build destination already exists");
-        let parent = destination
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
+        let parent = crate::parent_or_current(destination);
         let name = export_resource_name(destination, true)?;
         let (files, guide) = self.export_files(name, true, &options)?;
         progress.begin(files.len() + self.assets.len());
@@ -1252,19 +1268,21 @@ impl WeaponPackProject {
         // leaves normal streaming writes in charge of reporting disk errors.
         #[cfg(windows)]
         {
+            use rayon::prelude::*;
             use std::os::windows::io::AsRawHandle;
             use windows_sys::Win32::Storage::FileSystem::{
                 FILE_ALLOCATION_INFO, FileAllocationInfo, SetFileInformationByHandle,
             };
-            let mut bytes = 0i64;
-            for asset in &self.assets {
-                progress.check()?;
-                asset_name(asset)?;
-                let size = fs::metadata(project_folder.join("assets").join(asset))?.len();
-                bytes = bytes
-                    .checked_add(i64::try_from(size)?)
-                    .context("ZIP too large")?;
-            }
+            let assets = project_folder.join("assets");
+            let bytes = self
+                .assets
+                .par_iter()
+                .map(|asset| -> Result<i64> {
+                    progress.check()?;
+                    asset_name(asset)?;
+                    Ok(i64::try_from(fs::metadata(assets.join(asset))?.len())?)
+                })
+                .try_reduce(|| 0, |a, b| a.checked_add(b).context("ZIP too large"))?;
             if bytes >= 64 * 1024 * 1024 {
                 let info = FILE_ALLOCATION_INFO {
                     AllocationSize: bytes,
@@ -1280,7 +1298,7 @@ impl WeaponPackProject {
                 }
             }
         }
-        let mut zip = zip::ZipWriter::new(std::io::BufWriter::with_capacity(
+        let mut zip = zip::ZipWriter::new_stream(std::io::BufWriter::with_capacity(
             128 * 1024,
             staged.as_file_mut(),
         ));
@@ -1355,14 +1373,13 @@ impl WeaponPackProject {
         )
     }
 
-    pub(crate) fn export_files(
-        &self,
-        name: &str,
-        zip: bool,
-        options: &BuildOptions,
-    ) -> Result<(BTreeMap<String, String>, ExportGuide)> {
+    /// Default resource text files, excluding the destination-specific installation guide.
+    pub fn preview_files(&self) -> Result<BTreeMap<String, String>> {
+        self.compile_with_labels(&BuildOptions::default())
+    }
+
+    fn compile_with_labels(&self, options: &BuildOptions) -> Result<BTreeMap<String, String>> {
         let mut files = self.compile()?;
-        let guide = self.export_guide(name, zip, options)?;
         let mut names_script = String::new();
         let mut registered = BTreeSet::new();
         for weapon in self.weapons.iter().filter(|weapon| !weapon.patch) {
@@ -1389,6 +1406,17 @@ impl WeaponPackProject {
                 .context("Missing resource manifest")?
                 .push_str("\nclient_script 'cl_weaponnames.lua'\n");
         }
+        Ok(files)
+    }
+
+    pub(crate) fn export_files(
+        &self,
+        name: &str,
+        zip: bool,
+        options: &BuildOptions,
+    ) -> Result<(BTreeMap<String, String>, ExportGuide)> {
+        let mut files = self.compile_with_labels(options)?;
+        let guide = self.export_guide(name, zip, options)?;
         files.insert("INSTALL.md".into(), guide.instructions.clone());
         if options.spawn_names {
             let names: Vec<_> = self
@@ -1421,7 +1449,13 @@ impl WeaponPackProject {
         let mut entries = String::from(
             "-- Paste these entries inside the existing Weapons table in ox_inventory/data/weapons.lua.\n",
         );
-        let mut seen = std::collections::BTreeSet::new();
+        let add_ons: BTreeSet<_> = self
+            .weapons
+            .iter()
+            .filter(|weapon| !weapon.patch)
+            .map(|weapon| weapon.info.field("Name").to_ascii_uppercase())
+            .collect();
+        let mut seen = BTreeSet::new();
         let mut needs_ammo = Vec::new();
         if !self.weapons.is_empty() {
             instructions.push_str("\n## Weapon IDs\n");
@@ -1435,7 +1469,8 @@ impl WeaponPackProject {
                         .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
                 "Invalid weapon ID in export: {id}"
             );
-            if !seen.insert(id.to_ascii_uppercase()) {
+            let key = id.to_ascii_uppercase();
+            if (weapon.patch && add_ons.contains(&key)) || !seen.insert(key) {
                 continue;
             }
             let kind = if weapon.patch {
@@ -1477,9 +1512,7 @@ impl WeaponPackProject {
             }
             entries.push_str("    },\n");
         }
-        let inventory_entries = if options.ox_inventory
-            && self.weapons.iter().any(|weapon| !weapon.patch)
-        {
+        let inventory_entries = if options.ox_inventory && !add_ons.is_empty() {
             instructions.push_str("\n## ox_inventory\n\n1. Open your server's ox_inventory/data/weapons.lua.\n2. Paste the entries from ox-weapons.lua inside the existing Weapons table. Keep the rest of that file, and update any existing entries with the same ID.\n3. Review the item weights and ammo names for your server, then restart it.\n");
             if !needs_ammo.is_empty() {
                 instructions.push_str(&format!(
@@ -1509,10 +1542,7 @@ impl WeaponPackProject {
             .and_then(|name| name.to_str())
             .context("Invalid filename")?;
         let file = MetaFile::parse(MetaKind::WeaponPatch, &crate::read_text(meta)?)?;
-        let parent = destination
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
+        let parent = crate::parent_or_current(destination);
         let staged = tempfile::tempdir_in(parent)?;
         let mut project = Self::new(name);
         for entry in fs::read_dir(source)? {
@@ -1538,10 +1568,7 @@ impl WeaponPackProject {
     }
     pub fn import(resource: &Path, destination: &Path) -> Result<Self> {
         ensure!(!destination.exists(), "Project destination already exists");
-        let parent = destination
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
+        let parent = crate::parent_or_current(destination);
         let name = resource
             .file_name()
             .and_then(|name| name.to_str())
@@ -1555,15 +1582,14 @@ impl WeaponPackProject {
         let mut project = Self::new(name);
         let staged = tempfile::tempdir_in(parent)?;
         let stream = resource.join("stream");
+        let assets = staged.path().join("assets");
         if stream.is_dir() {
             ensure!(
                 !fs::symlink_metadata(&stream)?.file_type().is_symlink(),
                 "Symlinked stream folder"
             );
-            let assets = staged.path().join("assets");
             fs::create_dir(&assets)?;
         }
-        let assets = staged.path().join("assets");
         let mut copied = BTreeMap::<String, (String, std::path::PathBuf)>::new();
         let mut patterns = GlobSetBuilder::new();
         for (_, pattern) in &declarations {
@@ -1699,14 +1725,25 @@ fn data_files(manifest: &str) -> Result<Vec<(MetaKind, String)>> {
     // Tokenize string literals and comments so commented directives and quoted prose are ignored.
     static LEXER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-        r#"(?s)--\[\[.*?\]\]|--[^\r\n]*|\[\[.*?\]\]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|[A-Za-z_][A-Za-z_0-9]*|[^\s]"#,
-    ).expect("valid manifest token pattern")
+            r#"(?s)(?:--)?\[(=*)\[|--[^\r\n]*|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|[A-Za-z_][A-Za-z_0-9]*|[^\s]"#,
+        ).expect("valid manifest token pattern")
     });
-    let tokens: Vec<_> = LEXER
-        .find_iter(manifest)
-        .map(|token| token.as_str())
-        .filter(|token| !token.starts_with("--"))
-        .collect();
+    let mut tokens = Vec::new();
+    let mut cursor = 0;
+    while let Some(capture) = LEXER.captures_at(manifest, cursor) {
+        let token = capture.get(0).unwrap();
+        cursor = token.end();
+        if let Some(level) = capture.get(1) {
+            let close = format!("]{}]", level.as_str());
+            let end = manifest[cursor..]
+                .find(&close)
+                .context("Unterminated Lua long bracket")?;
+            cursor += end + close.len();
+        }
+        if !token.as_str().starts_with("--") {
+            tokens.push(&manifest[token.start()..cursor]);
+        }
+    }
     let mut declarations = Vec::new();
     for (index, token) in tokens.iter().enumerate() {
         if *token != "data_file" {
@@ -1747,6 +1784,16 @@ fn data_files(manifest: &str) -> Result<Vec<(MetaKind, String)>> {
 }
 
 fn literal(token: &str) -> Option<&str> {
+    if let Some(rest) = token.strip_prefix('[') {
+        let delimiter = rest.find('[')? + 2;
+        let body = &token[delimiter..token.len() - delimiter];
+        return Some(
+            body.strip_prefix("\r\n")
+                .or_else(|| body.strip_prefix("\n\r"))
+                .or_else(|| body.strip_prefix(['\r', '\n']))
+                .unwrap_or(body),
+        );
+    }
     token
         .strip_prefix('\'')
         .and_then(|token| token.strip_suffix('\''))

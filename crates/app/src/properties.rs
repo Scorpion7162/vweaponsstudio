@@ -1,4 +1,21 @@
 use super::*;
+
+fn property_visible(component: bool, advanced: bool, section: Section, tag: &str) -> bool {
+    if matches!(
+        tag,
+        "Damage" | "TimeBetweenShots" | "WeaponRange" | "AnimReloadRate"
+    ) {
+        return false;
+    }
+    if component {
+        return section == Section::General && (advanced || simple_field(true, section, tag));
+    }
+    if advanced && section != Section::Effects {
+        return section == Section::of(tag);
+    }
+    simple_field(false, section, tag)
+}
+
 pub(super) struct Preset {
     class: Archetype,
     base: Option<BaseWeapon>,
@@ -87,21 +104,7 @@ impl Editor {
         let mut values = Vec::new();
         for (index, child) in node.children.iter().enumerate() {
             let tag = child.tag.as_str();
-            let visible = if section == Section::Ammo {
-                ammo_field(tag)
-            } else if !self.advanced || section == Section::Effects {
-                simple_field(self.selection.components, section, tag)
-            } else {
-                self.selection.components || section == Section::All || section == Section::of(tag)
-            };
-            let featured_stat = matches!(
-                tag,
-                "Damage" | "TimeBetweenShots" | "WeaponRange" | "AnimReloadRate"
-            );
-            if visible
-                && (section == Section::All
-                    || (!featured_stat && (section != Section::Ballistics || !ammo_field(tag))))
-            {
+            if property_visible(self.selection.components, self.advanced, section, tag) {
                 fields(child, &mut vec![index], tag, &mut values);
             }
         }
@@ -155,11 +158,15 @@ impl Editor {
                 );
             }
             last_group = group.to_owned();
-            let vector = values.iter().any(|(_, _, label, _)| {
-                label
-                    .rsplit_once(" · ")
-                    .is_some_and(|(_, key)| matches!(key, "x" | "y" | "z"))
-            });
+            let axis_label = |label: &str| match label.rsplit_once(" · ")?.1 {
+                "x" => Some("X"),
+                "y" => Some("Y"),
+                "z" => Some("Z"),
+                _ => None,
+            };
+            let vector = values
+                .iter()
+                .any(|(_, _, label, _)| axis_label(label).is_some());
             let mut inputs = div()
                 .flex()
                 .gap_1()
@@ -167,26 +174,11 @@ impl Editor {
                 .when(vector, |row| row.w_full().flex_wrap())
                 .when(!vector, |row| row.flex_shrink_0().max_w(relative(0.65)));
             for (path, attr, label, value) in values {
-                let axis = label.rsplit_once(" · ").and_then(|(_, key)| match key {
-                    "x" => Some("X"),
-                    "y" => Some("Y"),
-                    "z" => Some("Z"),
-                    _ => None,
-                });
+                let axis = axis_label(label);
                 let active=self.input.as_ref().filter(|s|matches!(&s.target,Target::Property(current,key)|Target::Choice(current,key) if current==path && key==attr));
                 let choosing = active.is_some_and(|s| matches!(s.target, Target::Choice(..)));
                 let choices = field_choices(tag, value);
                 let audio = tag == "Audio";
-                let display = if let Some(s) = active.filter(|_| !choosing) {
-                    s.text().to_owned()
-                } else if !choices.is_empty() {
-                    let label = if audio { sound_label(value) } else { value };
-                    format!("{label} ▾")
-                } else if value.is_empty() {
-                    "—".into()
-                } else {
-                    display_number(value)
-                };
                 let popup = (choosing && !choices.is_empty()).then(|| {
                     let mut menu = div()
                         .id("field-choice-menu")
@@ -278,11 +270,7 @@ impl Editor {
                 let scrub_handle = numeric.map(|number| {
                     let path = path.clone();
                     let raw = value.clone();
-                    let decimals = if value.contains('.') {
-                        if axis.is_some() { 3 } else { 2 }
-                    } else {
-                        0
-                    };
+                    let decimals = if value.contains('.') { 2 } else { 0 };
                     div()
                         .id(("scrub", index))
                         .absolute()
@@ -337,20 +325,24 @@ impl Editor {
                                 .child(
                                     value_field(
                                         index,
-                                        if active.is_some() && self.scrub.is_some() {
+                                        if let Some(s) =
+                                            active.filter(|_| !choosing && self.scrub.is_some())
+                                        {
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
                                                 .truncate()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(rgb(theme_color(ACCENT)))
-                                                .child(display)
+                                                .child(s.text().to_owned())
                                                 .into_any_element()
                                         } else if has_choices && (active.is_none() || choosing) {
+                                            let label =
+                                                if audio { sound_label(&value) } else { &value };
                                             div()
                                                 .flex_1()
                                                 .truncate()
-                                                .child(display)
+                                                .child(format!("{label} ▾"))
                                                 .into_any_element()
                                         } else {
                                             self.text_input(
@@ -367,8 +359,6 @@ impl Editor {
                                     )
                                     .when(numeric.is_some(), |field| field.pr(px(19.)))
                                     .overflow_hidden()
-                                    .bg(rgb(theme_color(INPUT)))
-                                    .border_1()
                                     .border_color(rgb(theme_color(if active.is_some() {
                                         FOCUS
                                     } else {
@@ -453,17 +443,68 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
-    use super::{Archetype, Preset};
+    use super::{Archetype, Preset, Section, property_visible};
+
+    #[test]
+    fn each_weapon_property_has_one_keyboard_target() {
+        let sections = [
+            Section::General,
+            Section::Ballistics,
+            Section::Ammo,
+            Section::Recoil,
+            Section::Effects,
+            Section::Aim,
+        ];
+        for advanced in [false, true] {
+            for (tag, expected) in [
+                ("Audio", Section::Effects),
+                ("BatchSpread", Section::Ammo),
+                ("BulletsInBatch", Section::Ammo),
+                ("ClipSize", Section::Ammo),
+                ("ReloadTimeMP", Section::Ammo),
+                ("RecoilShakeHash", Section::Effects),
+                ("RecoilShakeHashFirstPerson", Section::Effects),
+                ("RecoilShakeAmplitude", Section::Recoil),
+            ] {
+                for section in sections {
+                    assert_eq!(
+                        property_visible(false, advanced, section, tag),
+                        section == expected,
+                        "{tag}, advanced={advanced}"
+                    );
+                }
+            }
+            assert!(sections.into_iter().all(|section| !property_visible(
+                false,
+                advanced,
+                section,
+                "AnimReloadRate"
+            )));
+            assert!(property_visible(
+                true,
+                advanced,
+                Section::General,
+                "ClipSize"
+            ));
+        }
+    }
+
     #[test]
     fn reset_uses_exact_preset_and_ignores_identity() {
-        let preset = Preset::new(Archetype::Pistol, None).unwrap();
+        let mut preset = Preset::new(Archetype::Pistol, None).unwrap();
         let mut child = preset.info.child("TimeBetweenShots").unwrap().clone();
         assert_eq!(preset.changed_number(&child, 0), None);
         let raw = std::mem::replace(&mut child.attributes[0].1, "0.987654".into());
         assert_eq!(preset.changed_number(&child, 0), Some(raw));
-        assert_eq!(
-            preset.changed_number(preset.info.child("Name").unwrap(), 0),
-            None
-        );
+        let index = preset.fields["Name"];
+        let name = &mut preset.info.children[index];
+        let mut fields = Vec::new();
+        crate::fields(name, &mut vec![index], "Name", &mut fields);
+        assert!(matches!(fields.as_slice(), [(_, None, _, _)]));
+
+        name.attributes.push(("hash".into(), "123".into()));
+        let mut renamed = name.clone();
+        renamed.attributes[0].1 = "456".into();
+        assert_eq!(preset.changed_number(&renamed, 0), None);
     }
 }

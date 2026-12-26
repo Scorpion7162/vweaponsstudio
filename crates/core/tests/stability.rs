@@ -11,6 +11,31 @@ fn project() -> Result<WeaponPackProject> {
 }
 
 #[test]
+fn export_summary_reports_missing_assets_before_duplicates() -> Result<()> {
+    let temp = tempdir()?;
+    let root = temp.path();
+    let mut p = project()?;
+    p.save(root)?;
+    let payload = vec![42; 2 * 1024 * 1024 + 1];
+    for name in ["a.ydr", "b.ydr", "empty.ytd", "missing.ytd"] {
+        p.assets.insert(name.into());
+    }
+    for name in ["a.ydr", "b.ydr"] {
+        fs::write(root.join("assets").join(name), &payload)?;
+    }
+    fs::write(root.join("assets/empty.ytd"), [])?;
+    let summary = p.export_summary(root)?;
+    assert_eq!(
+        summary.issues,
+        [
+            "Missing asset missing.ytd",
+            "Duplicate content: a.ydr and b.ydr"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn managed_export_updates_only_owned_files_and_respects_cancellation() -> Result<()> {
     let tmp = tempdir()?;
     let root = tmp.path();
@@ -406,6 +431,9 @@ fn zip_keeps_asset_boundaries_and_aborts_on_missing_input() -> Result<()> {
         ("b.ydr", vec![17; 2 * 1024 * 1024]),
         ("c.ytd", vec![42; 4 * 1024 * 1024 + 13]),
         ("d.ytd", vec![7]),
+        ("e.ydr", vec![42; 2 * 1024 * 1024 + 1]),
+        ("f.ydr", vec![42; 2 * 1024 * 1024 + 1]),
+        ("g.ytd", vec![]),
     ];
     for (name, bytes) in &files {
         p.assets.insert((*name).into());
@@ -418,11 +446,13 @@ fn zip_keeps_asset_boundaries_and_aborts_on_missing_input() -> Result<()> {
     p.assets.remove("missing.ytd");
     p.build_zip(root, &path, Default::default())?;
     let mut zip = zip::ZipArchive::new(fs::File::open(path)?)?;
-    for (name, expected) in files {
+    let start = zip.len() - files.len();
+    for (index, (name, expected)) in files.into_iter().enumerate() {
+        let mut file = zip.by_index(start + index)?;
+        assert_eq!(file.name(), format!("stream/{name}"));
         let mut bytes = Vec::new();
-        zip.by_name(&format!("stream/{name}"))?
-            .read_to_end(&mut bytes)?;
-        assert_eq!(bytes, expected);
+        file.read_to_end(&mut bytes)?;
+        assert!(bytes == expected, "Wrong payload for {name}");
     }
     Ok(())
 }

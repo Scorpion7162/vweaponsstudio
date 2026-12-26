@@ -201,17 +201,7 @@ impl Editor {
             move |e, path| {
                 e.job = Some(Box::new(move || {
                     let old = WeaponPackProject::load_manifest(&path)?;
-                    let mut lines = vec![];
-                    diff(
-                        "",
-                        &serde_json::to_value(old)?,
-                        &serde_json::to_value(&*project)?,
-                        &mut lines,
-                    );
-                    if lines.is_empty() {
-                        lines.push("No metadata differences.".into());
-                    }
-                    Ok(JobResult::Changes(lines.join("\n")))
+                    changes(&old, &project, "No metadata differences.")
                 }));
                 Ok(())
             },
@@ -222,21 +212,37 @@ impl Editor {
         let baseline = self.history.saved.clone().context("No saved revision")?;
         let project = project.clone();
         self.job = Some(Box::new(move || {
-            let previous = serde_json::to_value(&*baseline)?;
-            let current = serde_json::to_value(&*project)?;
-            let mut lines = vec![];
-            diff("", &previous, &current, &mut lines);
-            if lines.is_empty() {
-                lines.push("No metadata changes since the last save.".into());
-            }
-            Ok(JobResult::Changes(lines.join("\n")))
+            changes(
+                &baseline,
+                &project,
+                "No metadata changes since the last save.",
+            )
         }));
         Ok(())
     }
 }
 
+fn changes(
+    before: &WeaponPackProject,
+    after: &WeaponPackProject,
+    empty: &str,
+) -> Result<JobResult> {
+    let mut lines = Vec::new();
+    diff(
+        "",
+        &serde_json::to_value(before)?,
+        &serde_json::to_value(after)?,
+        &mut lines,
+    );
+    if lines.is_empty() {
+        lines.push(empty.into());
+    }
+    Ok(JobResult::Changes(lines.join("\n")))
+}
+
 fn diff(path: &str, a: &serde_json::Value, b: &serde_json::Value, out: &mut Vec<String>) {
-    if a == b || out.len() >= 500 {
+    const LIMIT: usize = 500;
+    if a == b {
         return;
     }
     match (a, b) {
@@ -247,36 +253,97 @@ fn diff(path: &str, a: &serde_json::Value, b: &serde_json::Value, out: &mut Vec<
                 .collect::<std::collections::BTreeSet<_>>()
             {
                 diff(&format!("{path}/{key}"), &a[key], &b[key], out);
+                if out.len() > LIMIT {
+                    break;
+                }
             }
         }
         (serde_json::Value::Array(x), serde_json::Value::Array(y)) => {
             for i in 0..x.len().max(y.len()) {
                 diff(&format!("{path}/{i}"), &a[i], &b[i], out);
-                if out.len() >= 500 {
+                if out.len() > LIMIT {
                     break;
                 }
             }
         }
+        _ if out.len() == LIMIT => out.push("More changes omitted".into()),
         _ => out.push(format!(
             "{path}   {} → {}",
             a.to_string().chars().take(160).collect::<String>(),
             b.to_string().chars().take(160).collect::<String>()
         )),
     }
-    if out.len() == 500 {
-        out.push("More changes omitted".into());
-    }
 }
 
+fn rename_component(
+    project: &mut WeaponPackProject,
+    index: usize,
+    field: usize,
+    id: &str,
+) -> Result<Vec<usize>> {
+    use vweapons_core::hash_name;
+    let mut linked = Vec::new();
+
+    let name = &project.components[index].info.children[field].text;
+    if name == id {
+        return Ok(linked);
+    }
+    ensure!(
+        !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'),
+        "Use a component ID with letters, digits, or underscores."
+    );
+    let previous = hash_name(name);
+    let next = hash_name(id);
+    for (other, entry) in project.components.iter().enumerate() {
+        if other != index {
+            let hash = hash_name(entry.info.field("Name"));
+            ensure!(
+                hash != previous,
+                "This component ID has multiple definitions."
+            );
+            ensure!(hash != next, "That component ID is already in use.");
+        }
+    }
+    if !name.is_empty() {
+        for (index, weapon) in project.weapons.iter_mut().enumerate() {
+            let Some(root) = weapon
+                .info
+                .children
+                .iter()
+                .position(|n| n.tag == "AttachPoints")
+            else {
+                continue;
+            };
+            for point in &mut weapon.info.children[root].children {
+                let Some(list) = point.children.iter_mut().find(|n| n.tag == "Components") else {
+                    continue;
+                };
+                for link in &mut list.children {
+                    if let Some(name) = link.children.iter_mut().find(|n| n.tag == "Name")
+                        && hash_name(&name.text) == previous
+                    {
+                        name.text = id.into();
+                        linked.push(index);
+                    }
+                }
+            }
+        }
+    }
+    project.components[index].info.children[field].text = id.into();
+    Ok(linked)
+}
+
+/// Returns the weapon rows changed indirectly by a component rename.
 pub fn apply_fields(
     project: &mut WeaponPackProject,
     targets: &std::collections::BTreeSet<(bool, usize)>,
     indices: &[usize],
     attr: Option<usize>,
     value: &str,
-) -> Result<()> {
+) -> Result<Vec<usize>> {
     ensure!(!indices.is_empty() && !targets.is_empty(), "Select a field");
     let mut expected = None;
+    let mut mount: Option<&str> = None;
     let mut rename = None;
     for &(component, index) in targets {
         let mut node = if component {
@@ -287,17 +354,24 @@ pub fn apply_fields(
         .context("Entry no longer exists")?;
         let mut path = Vec::new();
         for &part in indices {
-            node = node
+            let child = node
                 .children
                 .get(part)
                 .context("Field missing from selection")?;
+            if targets.len() > 1 && node.tag == "AttachPoints" {
+                let bone = child.field("AttachBone");
+                ensure!(
+                    !bone.is_empty() && mount.is_none_or(|first| first.eq_ignore_ascii_case(bone)),
+                    "Select attachments on matching weapon bones"
+                );
+                mount = Some(bone);
+            }
+            node = child;
             path.push(node.tag.as_str());
         }
         if indices.len() == 1 && node.tag == "Name" && attr.is_none() {
             ensure!(targets.len() == 1, "Rename one entry at a time");
-            if !component {
-                rename = Some(index);
-            }
+            rename = Some((component, index));
         }
         if let Some(i) = attr {
             let (key, old) = node
@@ -315,13 +389,19 @@ pub fn apply_fields(
         ensure!(
             expected
                 .as_ref()
-                .is_none_or(|first| first == &(component, path.clone())),
+                .is_none_or(|(kind, fields)| *kind == component && *fields == path),
             "Select entries with matching fields"
         );
         expected = Some((component, path));
     }
-    if let Some(index) = rename {
-        return project.rename_weapon(index, &value.trim().to_ascii_uppercase());
+    if let Some((component, index)) = rename {
+        let id = value.trim().to_ascii_uppercase();
+        return if component {
+            rename_component(project, index, indices[0], &id)
+        } else {
+            project.rename_weapon(index, &id)?;
+            Ok(Vec::new())
+        };
     }
     // The immutable pass verified every path before changing any entry.
     for &(component, index) in targets {
@@ -339,15 +419,19 @@ pub fn apply_fields(
             node.text = value.into();
         }
     }
-    Ok(())
+    Ok(Vec::new())
 }
 
 // Always check for interrupted edits, including explicit opens after a crash.
 pub(super) fn open_project(folder: PathBuf) -> Result<JobResult> {
+    let stamp = project_tools::stamp(&folder);
     let saved = WeaponPackProject::load(&folder)?;
+    project_tools::check(&folder, stamp)?;
     Ok(match recover(&folder) {
-        Some(snapshot) => JobResult::Recovered(folder, saved, ProjectSnapshot(Arc::new(snapshot))),
-        None => JobResult::Opened(folder, saved),
+        Some(snapshot) => {
+            JobResult::Recovered(folder, saved, ProjectSnapshot(Arc::new(snapshot)), stamp)
+        }
+        None => JobResult::Opened(folder, saved, stamp),
     })
 }
 
@@ -365,7 +449,87 @@ mod tests {
     use super::{History, ProjectSnapshot, apply_fields, diff, recover};
     use anyhow::Result;
     use std::{collections::BTreeSet, sync::Arc};
-    use vweapons_core::{Archetype, WeaponPackProject};
+    use vweapons_core::{Archetype, ComponentEntry, Node, WeaponPackProject};
+
+    #[test]
+    fn diff_reports_omissions_only_after_the_limit() {
+        for changes in [499, 500, 501] {
+            let mut next = vec![1; changes];
+            next.resize(502, 0);
+            let mut lines = vec![];
+            diff(
+                "",
+                &serde_json::json!({"entries": vec![0; 502]}),
+                &serde_json::json!({"entries": next}),
+                &mut lines,
+            );
+            assert_eq!(lines.len(), changes);
+            assert_eq!(
+                lines.last().unwrap() == "More changes omitted",
+                changes > 500
+            );
+        }
+    }
+
+    fn linked_project() -> Result<WeaponPackProject> {
+        let mut project = WeaponPackProject::new("demo");
+        for id in ["COMPONENT_ONE", "COMPONENT_TWO"] {
+            project.components.push(ComponentEntry {
+                info: Node::parse(&format!("<Item><Name>{id}</Name></Item>"))?,
+                assets: vec![],
+            });
+        }
+        for (id, bone) in [("WEAPON_ONE", "WAPClip"), ("WEAPON_TWO", "WAPGrip")] {
+            project.add_base_weapon(id, Archetype::Pistol, None, "demo", vec![])?;
+            project.weapons.last_mut().unwrap().info = Node::parse(&format!(
+                "<Item><Name>{id}</Name><AttachPoints><Item><AttachBone>{bone}</AttachBone>
+                <Components><Item><Name>component_one</Name></Item>
+                <Item><Name>COMPONENT_TWO</Name></Item></Components></Item></AttachPoints>
+                <Model>COMPONENT_ONE</Model></Item>"
+            ))?;
+        }
+        Ok(project)
+    }
+
+    #[test]
+    fn rename_component_updates_only_its_links_and_rejects_collisions() -> Result<()> {
+        let mut p = linked_project()?;
+        let targets = BTreeSet::from([(true, 0)]);
+        let original = p.clone();
+        for invalid in ["", "component_two"] {
+            assert!(apply_fields(&mut p, &targets, &[0], None, invalid).is_err());
+            assert_eq!(p, original);
+        }
+        assert_eq!(
+            apply_fields(&mut p, &targets, &[0], None, " component_new ")?,
+            [0, 1]
+        );
+        assert_eq!(p.components[0].info.field("Name"), "COMPONENT_NEW");
+        for weapon in &p.weapons {
+            let refs = &weapon.info.children[1].children[0].children[1].children;
+            assert_eq!(refs[0].field("Name"), "COMPONENT_NEW");
+            assert_eq!(refs[1].field("Name"), "COMPONENT_TWO");
+            assert_eq!(weapon.info.field("Model"), "COMPONENT_ONE");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn batch_attachment_edits_require_matching_mounts() -> Result<()> {
+        let mut p = linked_project()?;
+        let targets = BTreeSet::from([(false, 0), (false, 1)]);
+        let path = [1, 0, 1, 0, 0];
+        let original = p.clone();
+        assert!(apply_fields(&mut p, &targets, &path, None, "COMPONENT_NEW").is_err());
+        assert_eq!(p, original);
+        p.weapons[1].info.children[1].children[0].children[0].text = "wapclip".into();
+        apply_fields(&mut p, &targets, &path, None, "COMPONENT_NEW")?;
+        for weapon in &p.weapons {
+            let refs = &weapon.info.children[1].children[0].children[1].children;
+            assert_eq!(refs[0].field("Name"), "COMPONENT_NEW");
+        }
+        Ok(())
+    }
 
     #[test]
     fn edits_are_atomic_and_undo_branches() -> Result<()> {
@@ -413,7 +577,13 @@ mod tests {
             &serde_json::to_value(&*original)?,
             &mut lines,
         );
-        assert_eq!(lines.len(), 2);
+        let expected = [0, 1].map(|weapon| {
+            let prior = original.weapons[weapon].info.children[index]
+                .attr("value")
+                .unwrap();
+            format!(r#"/weapons/{weapon}/info/children/{index}/attributes/0/1   "12" → "{prior}""#)
+        });
+        assert_eq!(lines, expected);
         Ok(())
     }
     #[test]
@@ -422,6 +592,7 @@ mod tests {
         let root = tmp.path();
         let mut p = WeaponPackProject::new("example");
         p.save(root)?;
+        let original = p.clone();
         let checkpoint = root.join(".recovery");
         p.author = "newer".into();
         p.save(&checkpoint)?;
@@ -431,11 +602,13 @@ mod tests {
         file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1000000000))?;
         drop(file);
         assert_eq!(recover(root), Some(p.clone()));
-        let super::JobResult::Recovered(_, saved, restored) = super::open_project(root.to_owned())?
+        let super::JobResult::Recovered(_, saved, restored, stamp) =
+            super::open_project(root.to_owned())?
         else {
             panic!("Explicit project open missed a newer recovery snapshot");
         };
-        assert_ne!(saved.author, p.author);
+        assert_eq!(saved, original);
+        super::project_tools::check(root, stamp)?;
         assert_eq!(*restored, p);
         assert_eq!(WeaponPackProject::load(root)?, saved);
         std::fs::write(checkpoint.join("project.json"), "broken")?;

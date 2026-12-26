@@ -9,7 +9,7 @@ impl Editor {
             .gap_1()
             .child(heading("Pre-export checks"))
             .child(format!(
-                "{files} core files including {} assets · {} before optional files and compression",
+                "{files} core files including {} assets · {} before INSTALL.md, optional files and compression",
                 self.summary.files,
                 display_size(bytes)
             ))
@@ -96,10 +96,8 @@ impl Editor {
     }
 
     pub(super) fn inventory_export_fields(&self, cx: &mut Context<Self>) -> Div {
-        let panel = div()
+        let panel = surface()
             .p_4()
-            .rounded_lg()
-            .bg(rgb(theme_color(SIDEBAR)))
             .flex()
             .flex_col()
             .gap_2()

@@ -111,6 +111,7 @@ impl Node {
         let mut document = Self::new("");
         loop {
             let event = reader.read_event()?;
+            let current = stack.last_mut().unwrap_or(&mut document);
             match event {
                 Event::Start(ref start) | Event::Empty(ref start) => {
                     let mut node = Self::new(std::str::from_utf8(start.name().as_ref())?);
@@ -126,11 +127,7 @@ impl Node {
                         anyhow::ensure!(stack.len() < 96, "XML nesting exceeds 96 levels");
                         stack.push(node);
                     } else {
-                        stack
-                            .last_mut()
-                            .unwrap_or(&mut document)
-                            .children
-                            .push(node);
+                        current.children.push(node);
                     }
                 }
                 Event::End(_) => {
@@ -144,22 +141,12 @@ impl Node {
                         .children
                         .push(node);
                 }
-                Event::Text(value) => stack
-                    .last_mut()
-                    .unwrap_or(&mut document)
-                    .text
-                    .push_str(&value.decode()?),
-                Event::CData(value) => stack
-                    .last_mut()
-                    .unwrap_or(&mut document)
-                    .text
-                    .push_str(&value.decode()?),
+                Event::Text(value) => current.text.push_str(&value.decode()?),
+                Event::CData(value) => current.text.push_str(&value.decode()?),
                 Event::GeneralRef(value) => {
                     let decoded = value.decode()?;
                     let escaped = format!("&{decoded};");
-                    stack
-                        .last_mut()
-                        .unwrap_or(&mut document)
+                    current
                         .text
                         .push_str(&quick_xml::escape::unescape(&escaped)?);
                 }

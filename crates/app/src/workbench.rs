@@ -7,7 +7,6 @@ mod sidebar;
 #[path = "toolbar.rs"]
 mod toolbar;
 use super::*;
-use crate::icons::icon as raw_icon;
 use gpui::prelude::FluentBuilder;
 use std::time::SystemTime;
 #[path = "builder_ui.rs"]
@@ -132,7 +131,7 @@ type Properties = std::sync::Arc<Vec<Property>>;
 #[derive(Default)]
 struct InspectorCache {
     selection: Option<(usize, bool, bool)>,
-    sections: [Option<Properties>; 8],
+    sections: [Option<Properties>; 7],
 }
 
 #[derive(Default)]
@@ -194,7 +193,6 @@ pub(super) enum Section {
     Effects,
     Aim,
     Attachments,
-    All,
 }
 
 impl Section {
@@ -203,7 +201,11 @@ impl Section {
     }
 
     fn of(tag: &str) -> Self {
-        if tag.starts_with("FirstPerson")
+        if ammo_field(tag) {
+            Self::Ammo
+        } else if matches!(tag, "RecoilShakeHash" | "RecoilShakeHashFirstPerson") {
+            Self::Effects
+        } else if tag.starts_with("FirstPerson")
             || tag.starts_with("Reticule")
             || tag.contains("AimOffset")
         {
@@ -245,14 +247,17 @@ fn action_icon(label: &str) -> Option<&'static str> {
         "Save" | "● Save" | "Save project" => Some("save"),
         "↗ Asset folder" | "Open project…" | "FiveM resource folder" => Some("folder"),
         "New project" | "＋ Metadata" | "＋ Assets" | "Add Weapon" => Some("add"),
-        "◇ CodeWalker" | "Open in CodeWalker" => Some("mesh"),
-        "View Generated XML" | "Selected XML" | "fxmanifest.lua" => Some("code"),
-        "Export Resource" => Some("build"),
+        "Open in CodeWalker" => Some("mesh"),
+        "View Generated XML" | "fxmanifest.lua" => Some("code"),
         _ => None,
     }
 }
 fn icon(name: &'static str) -> Svg {
-    raw_icon(name).text_color(rgb(theme_color(MUTED)))
+    svg()
+        .path(name)
+        .size(px(14.))
+        .flex_shrink_0()
+        .text_color(rgb(theme_color(MUTED)))
 }
 
 fn surface() -> Div {
@@ -344,6 +349,8 @@ fn value_field(
 ) -> Stateful<Div> {
     div()
         .id(("value", index))
+        .bg(rgb(theme_color(INPUT)))
+        .border_1()
         .rounded_md()
         .h(px(36.))
         .px_2()
@@ -661,17 +668,11 @@ impl Editor {
         draft.xml().ok()
     }
     fn update_preview(&mut self, drawer: Option<&Drawer>) {
-        let Some(drawer) = drawer else {
-            self.preview = None;
-            return;
-        };
-        if self
-            .preview
-            .as_ref()
-            .is_some_and(|(cached, _, _)| cached == drawer)
-        {
+        if self.preview.as_ref().map(|(cached, ..)| cached) == drawer {
             return;
         }
+        self.preview = None;
+        let Some(drawer) = drawer else { return };
         let text = match drawer {
             Drawer::Changes(text) => text.to_string(),
             Drawer::SelectedXml => self
@@ -682,10 +683,7 @@ impl Editor {
                 .get(name)
                 .cloned()
                 .unwrap_or_else(|| "Output is unavailable. Check validation.".into()),
-            Drawer::Validation if self.diagnostics.is_empty() => {
-                "✓ No metadata issues found".into()
-            }
-            Drawer::Validation => self.diagnostics.join("\n"),
+            Drawer::Validation => return,
         };
         let lines: Vec<_> = text.lines().map(PreviewLine::new).collect();
         let widest = lines
@@ -705,13 +703,7 @@ impl Editor {
             self.selection.selected = id;
             self.selection.selected_entries.clear();
             self.advanced = true;
-            self.open_sections.insert(if component {
-                Section::General
-            } else if ammo_field(field) {
-                Section::Ammo
-            } else {
-                Section::of(field)
-            });
+            self.open_sections.insert(Section::General);
             self.dialogs.drawer = None;
             self.close_assets();
             self.preview = None;
@@ -725,12 +717,14 @@ impl Editor {
             {
                 self.begin_input(Target::Property(vec![i], None), child.text.clone());
             }
-        } else if let Some(asset) = project
-            .assets
-            .iter()
-            .filter(|a| text.contains(*a))
-            .max_by_key(|n| n.len())
-        {
+        } else if let Some(asset) = match issue_asset(text) {
+            Some(name) => project.assets.get(name),
+            None => project
+                .assets
+                .iter()
+                .filter(|a| text.contains(*a))
+                .max_by_key(|n| n.len()),
+        } {
             self.selection.weapon_filter = asset.clone();
             self.dialogs.drawer = None;
         }
@@ -778,11 +772,6 @@ impl Editor {
             Drawer::Validation => "Validation",
         }
         .to_owned();
-        let (lines, widest) = self
-            .preview
-            .as_ref()
-            .map(|(_, lines, widest)| (lines.clone(), *widest))
-            .unwrap_or_default();
         div()
             .flex_1()
             .min_w_0()
@@ -834,6 +823,9 @@ impl Editor {
             .child(if matches!(drawer, Drawer::Validation) {
                 self.validation_panel(cx).into_any_element()
             } else {
+                let (lines, widest) = self.preview.as_ref()
+                    .map(|(_, lines, widest)| (lines.clone(), *widest))
+                    .unwrap_or_default();
                 uniform_list("drawer-scroll", lines.len(), move |range, _, _| {
                     range
                         .map(|index| {
@@ -858,7 +850,7 @@ impl Editor {
                                         .text_color(rgb(theme_color(MUTED)))
                                         .child((index + 1).to_string()),
                                 )
-                                .child(div().text_color(rgb(color)).child(lines[index].styled()))
+                                .child(div().text_color(preview_color(color)).child(lines[index].styled()))
                         })
                         .collect()
                 })
@@ -922,6 +914,24 @@ impl Render for IssueTooltip {
             )
     }
 }
+
+fn invalidate_drag_preview(
+    preview: &mut Option<(Drawer, std::sync::Arc<Vec<PreviewLine>>, usize)>,
+) {
+    preview.take_if(|(drawer, ..)| matches!(drawer, Drawer::SelectedXml));
+}
+
+const PREVIEW_STRING: u32 = 0xb3d89d;
+
+fn preview_color(base: u32) -> Hsla {
+    let mut color = Hsla::from(rgb(theme_color(base)));
+    if PALETTE.with(|cell| cell.get().0 == preferences::Theme::Light) {
+        // Keep the selected hue legible on the white drawer background.
+        color.l = color.l.min(0.28);
+    }
+    color
+}
+
 pub(super) struct PreviewLine {
     source: String,
     styled: std::sync::OnceLock<(SharedString, Vec<std::ops::Range<usize>>)>,
@@ -951,11 +961,12 @@ impl PreviewLine {
 
             (text.into(), spans)
         });
+        let color = preview_color(PREVIEW_STRING);
         StyledText::new(text.clone()).with_highlights(spans.iter().cloned().map(|range| {
             (
                 range,
                 HighlightStyle {
-                    color: Some(rgb(0xb3d89d).into()),
+                    color: Some(color),
                     ..Default::default()
                 },
             )
@@ -1003,6 +1014,7 @@ fn field_choices(tag: &str, value: &str) -> std::borrow::Cow<'static, [&'static 
         "DamageType" => &["BULLET", "MELEE", "EXPLOSIVE", "FIRE", "ELECTRIC", "NONE"],
         "WeaponAttachBone" => &[
             "WAPClip",
+            "WAPBarrel",
             "WAPScop",
             "WAPScop_2",
             "WAPFlsh",
@@ -1081,30 +1093,21 @@ fn simple_field(component: bool, section: Section, tag: &str) -> bool {
         ),
         Section::Ballistics => matches!(
             tag,
-            "Damage"
-                | "DamageType"
+            "DamageType"
                 | "NetworkPlayerDamageModifier"
                 | "NetworkPedDamageModifier"
                 | "ForceHitPed"
-                | "ClipSize"
-                | "TimeBetweenShots"
-                | "BulletsInBatch"
                 | "Speed"
-                | "WeaponRange"
                 | "LockOnRange"
                 | "DamageFallOffRangeMin"
                 | "DamageFallOffRangeMax"
                 | "DamageFallOffModifier"
                 | "HeadShotDamageModifierPlayer"
                 | "HitLimbsDamageModifier"
-                | "ReloadTimeMP"
-                | "ReloadTimeSP"
-                | "AnimReloadRate"
         ),
         Section::Recoil => matches!(
             tag,
             "AccuracySpread"
-                | "BatchSpread"
                 | "AccurateModeAccuracyModifier"
                 | "RunAndGunAccuracyModifier"
                 | "RunAndGunAccuracyMinOverride"
@@ -1145,7 +1148,6 @@ fn field_label(field: &str) -> String {
         "FirstPersonScopeAttachmentRotationOffset" => "Attached scope rotation".into(),
         "FirstPersonScopeAttachmentFov" => "Attached scope FOV".into(),
         "FirstPersonScopeFov" => "Sight FOV".into(),
-        "CameraFov" => "Camera FOV".into(),
         "FirstPersonAimFovMin" => "Min first-person aim FOV".into(),
         "FirstPersonAimFovMax" => "Max first-person aim FOV".into(),
         "ReticuleHudPosition" => "HUD reticle position".into(),
@@ -1154,7 +1156,6 @@ fn field_label(field: &str) -> String {
         "HumanNameHash" => "Display name label".into(),
         "Audio" => "Sound set".into(),
         "Damage" => "Damage per hit".into(),
-        "DamageType" => "Damage type".into(),
         "NetworkPlayerDamageModifier" => "Multiplayer damage to players".into(),
         "NetworkPedDamageModifier" => "Multiplayer damage to NPCs".into(),
         "ForceHitPed" => "Impact force on characters".into(),
@@ -1177,8 +1178,6 @@ fn field_label(field: &str) -> String {
         "RunAndGunAccuracyModifier" => "Moving spread multiplier".into(),
         "RunAndGunAccuracyMinOverride" => "Minimum moving spread override".into(),
         "RecoilAccuracyMax" => "Maximum recoil spread".into(),
-        "RecoilErrorTime" => "Recoil error time".into(),
-        "RecoilRecoveryRate" => "Recoil recovery rate".into(),
         "RecoilShakeAmplitude" => "Camera shake strength".into(),
         "MinTimeBetweenRecoilShakes" => "Minimum time between camera shakes".into(),
         "IkRecoilDisplacement" => "Weapon kick displacement".into(),
@@ -1205,8 +1204,7 @@ fn readable_field_name(field: &str) -> String {
         if starts_word {
             label.push(' ');
         }
-        if index > 0 && (starts_word && chars.get(index + 1).is_some_and(char::is_ascii_lowercase))
-        {
+        if starts_word && chars.get(index + 1).is_some_and(char::is_ascii_lowercase) {
             label.push(ch.to_ascii_lowercase());
         } else {
             label.push(ch);
@@ -1247,23 +1245,6 @@ fn field_unit(field: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-fn display_number(value: &str) -> String {
-    let Ok(number) = value.parse::<f64>() else {
-        return value.into();
-    };
-    if !number.is_finite() || !value.contains('.') {
-        return value.into();
-    }
-    let rounded = format!("{number:.5}");
-    if rounded
-        .parse::<f64>()
-        .is_ok_and(|shown| shown == 0. && number != 0.)
-    {
-        return value.into();
-    }
-    rounded.trim_end_matches('0').trim_end_matches('.').into()
-}
-
 fn sidebar_scrollbar(rows: usize, handle: UniformListScrollHandle) -> impl IntoElement {
     canvas(
         |_, _, _| (),
@@ -1321,6 +1302,8 @@ fn modified_label(time: SystemTime) -> String {
         format!("Modified {} min ago", seconds / 60)
     } else if seconds < 86400 {
         format!("Modified {} hr ago", seconds / 3600)
+    } else if seconds < 2 * 86400 {
+        "Modified 1 day ago".into()
     } else {
         format!("Modified {} days ago", seconds / 86400)
     }
@@ -1407,6 +1390,7 @@ impl Editor {
         if session.text() != next && number.is_finite() {
             session.set_value(next);
             scrub.moved = true;
+            invalidate_drag_preview(&mut self.preview);
             cx.notify();
         }
     }
@@ -1414,9 +1398,6 @@ impl Editor {
     pub(super) fn finish_numeric_drag(&mut self, x: Option<Pixels>, cx: &mut Context<Self>) {
         if self.stat_drag.is_some() {
             self.finish_stat_drag(x, cx);
-            return;
-        }
-        if self.scrub.is_none() {
             return;
         }
         if let Some(x) = x {
@@ -1637,9 +1618,8 @@ impl Render for Editor {
                         cx.notify();
                         return;
                     }
-                    if this.panes.drag.take().is_some() {
-                        this.persist_layout(cx);
-                    }
+                    this.panes.drag = None;
+                    this.persist_layout(cx);
                 }
                 if let Some(crate::visual::Visual::Compare(v)) = &mut this.visual {
                     if event.pressed_button != Some(MouseButton::Left) {
@@ -1909,7 +1889,31 @@ fn node_matches(n: &Node, q: &str) -> bool {
         || n.children.iter().any(|c| node_matches(c, q))
 }
 
+fn issue_asset(text: &str) -> Option<&str> {
+    text.strip_prefix("Missing asset ")
+        .or_else(|| missing_texture_model(text))
+        .or_else(|| {
+            text.strip_prefix("Could not check embedded textures in ")?
+                .split_once(": ")
+                .map(|(asset, _)| asset)
+        })
+}
+
 fn issue_target(project: &WeaponPackProject, text: &str) -> Option<(bool, usize, &'static str)> {
+    if let Some(asset) = issue_asset(text) {
+        return project
+            .weapons
+            .iter()
+            .position(|entry| entry.assets.iter().any(|name| name == asset))
+            .map(|id| (false, id, "Model"))
+            .or_else(|| {
+                project
+                    .components
+                    .iter()
+                    .position(|entry| entry.assets.iter().any(|name| name == asset))
+                    .map(|id| (true, id, "Model"))
+            });
+    }
     let named = |node: &Node| {
         let name = node.field("Name");
         (!name.is_empty()
@@ -1949,6 +1953,101 @@ fn issue_target(project: &WeaponPackProject, text: &str) -> Option<(bool, usize,
 mod search_tests {
     use super::{Section, issue_target, node_matches, simple_field};
     use vweapons_core::{Archetype, WeaponPackProject};
+
+    #[test]
+    fn asset_warnings_match_whole_filenames_before_suffixes() -> anyhow::Result<()> {
+        let mut project = WeaponPackProject::new("test");
+        for (id, model) in [("WEAPON_A", "gun"), ("WEAPON_B", "biggun")] {
+            project.add_base_weapon(
+                id,
+                Archetype::Pistol,
+                None,
+                model,
+                vec![format!("{model}.ydr")],
+            )?;
+        }
+        for issue in [
+            "Missing asset biggun.ydr",
+            "The model biggun.ydr has no matching external texture (biggun.ytd) or embedded texture dictionary.",
+            "Could not check embedded textures in biggun.ydr: file not found.",
+        ] {
+            assert_eq!(issue_target(&project, issue), Some((false, 1, "Model")));
+        }
+        assert_eq!(issue_target(&project, "Missing asset othergun.ydr"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_drag_updates_only_invalidate_selected_xml() {
+        use super::{Drawer, PreviewLine, invalidate_drag_preview};
+        for value in ["10", "20", "30"] {
+            let lines = std::sync::Arc::new(vec![PreviewLine::new(value)]);
+            let mut preview = Some((Drawer::SelectedXml, lines.clone(), 0));
+            invalidate_drag_preview(&mut preview);
+            assert!(preview.is_none());
+            let mut file = Some((Drawer::File("weapons.meta".into()), lines, 0));
+            invalidate_drag_preview(&mut file);
+            assert!(file.is_some());
+        }
+    }
+
+    #[test]
+    fn preview_text_contrasts_with_every_theme_and_tracks_the_accent() {
+        use super::{
+            ACCENT, FG, PALETTE, PREVIEW_STRING, SIDEBAR, preferences::Theme, preview_color,
+            theme_color,
+        };
+        fn luminance(color: gpui::Rgba) -> f32 {
+            let linear = |v: f32| {
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+        }
+        let previous = PALETTE.with(|cell| cell.get());
+        for theme in [Theme::Carbon, Theme::Black, Theme::Light] {
+            for accent in [ACCENT, 0x60a5fa, 0x34d399, 0xc084fc] {
+                PALETTE.with(|cell| cell.set((theme, accent)));
+                let background = luminance(gpui::rgb(theme_color(SIDEBAR)));
+                assert_eq!(
+                    preview_color(ACCENT).h,
+                    gpui::Hsla::from(gpui::rgb(accent)).h
+                );
+                for token in [FG, ACCENT, PREVIEW_STRING] {
+                    let text = luminance(preview_color(token).to_rgb());
+                    let contrast = (text.max(background) + 0.05) / (text.min(background) + 0.05);
+                    assert!(
+                        contrast >= 4.5,
+                        "{theme:?}, {token:x} has contrast {contrast}"
+                    );
+                }
+            }
+        }
+        PALETTE.with(|cell| cell.set(previous));
+    }
+
+    #[test]
+    fn attachment_choices_include_all_generated_bones_and_allow_custom_text() {
+        for kind in vweapons_core::ComponentKind::ALL {
+            let bone = kind.weapon_bone();
+            assert!(super::field_choices("WeaponAttachBone", bone).contains(&bone));
+        }
+        assert!(super::field_choices("WeaponAttachBone", "CustomBone").is_empty());
+    }
+
+    #[test]
+    fn modified_label_uses_singular_for_the_first_day() {
+        let now = std::time::SystemTime::now();
+        let hours_ago =
+            |hours: u64| super::modified_label(now - std::time::Duration::from_secs(3600 * hours));
+        assert_eq!(hours_ago(23), "Modified 23 hr ago");
+        assert_eq!(hours_ago(24), "Modified 1 day ago");
+        assert_eq!(hours_ago(47), "Modified 1 day ago");
+        assert_eq!(hours_ago(48), "Modified 2 days ago");
+    }
 
     #[test]
     fn sound_set_only_appears_in_audio_and_vfx() {
@@ -1991,7 +2090,7 @@ mod search_tests {
         panes.reveal(1);
         panes.preferred = [580., 510.];
         panes.layout(1100., false);
-        assert!(panes.width.iter().sum::<f32>() <= 1100. - 460. - 12.);
+        assert_eq!(panes.width, [196., 432.]);
         panes.hidden[0] = true;
         panes.layout(1800., false);
         assert_eq!(panes.width, [0., 510.]);
@@ -2007,6 +2106,8 @@ mod search_tests {
         assert!(node_matches(&p.weapons[0].info, "damage"));
         assert!(node_matches(&p.weapons[0].info, "sample"));
         assert!(!node_matches(&p.weapons[0].info, "absent"));
+        let nested = super::Node::parse(r#"<Item><Fx><Flash value="Muzzle"/></Fx></Item>"#)?;
+        assert!(node_matches(&nested, "muzzle"));
         assert_eq!(
             issue_target(
                 &p,

@@ -14,6 +14,18 @@ fn card() -> Div {
         .border_color(rgb(theme_color(HAIRLINE)))
 }
 
+fn side_pane(width: f32) -> Div {
+    div()
+        .w(px(width))
+        .flex_shrink_0()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .bg(rgb(theme_color(SIDEBAR)))
+        .border_l_1()
+        .border_color(rgb(theme_color(LINE)))
+}
+
 fn button(
     id: impl Into<ElementId>,
     glyph: &'static str,
@@ -44,7 +56,7 @@ fn number(value: f64) -> String {
 
 #[derive(Clone, Copy)]
 struct Stat {
-    tags: &'static [&'static str],
+    tag: &'static str,
     label: &'static str,
     unit: &'static str,
     max: f64,
@@ -54,7 +66,7 @@ struct Stat {
 
 const STATS: [Stat; 4] = [
     Stat {
-        tags: &["Damage"],
+        tag: "Damage",
         label: "Damage",
         unit: "per hit",
         max: 200.,
@@ -62,7 +74,7 @@ const STATS: [Stat; 4] = [
         rpm: false,
     },
     Stat {
-        tags: &["TimeBetweenShots"],
+        tag: "TimeBetweenShots",
         label: "Fire rate",
         unit: "RPM",
         max: 1600.,
@@ -70,7 +82,7 @@ const STATS: [Stat; 4] = [
         rpm: true,
     },
     Stat {
-        tags: &["WeaponRange"],
+        tag: "WeaponRange",
         label: "Range",
         unit: "m",
         max: 1500.,
@@ -78,7 +90,7 @@ const STATS: [Stat; 4] = [
         rpm: false,
     },
     Stat {
-        tags: &["AnimReloadRate"],
+        tag: "AnimReloadRate",
         label: "Reload animation speed",
         unit: "×",
         max: 12.,
@@ -88,32 +100,44 @@ const STATS: [Stat; 4] = [
 ];
 
 impl Stat {
+    fn numeric(self, value: f64) -> String {
+        if self.rpm {
+            format!("{value:.0}")
+        } else {
+            number(value)
+        }
+    }
+
+    fn delta(self, value: f64, reference: f64) -> String {
+        let change = self.numeric(value - reference);
+        match change.as_str() {
+            "0" | "-0" => "0".into(),
+            _ if value > reference => format!("+{change}"),
+            _ => change,
+        }
+    }
+
     fn locate(self, entry: &Node) -> Option<(usize, usize, f64)> {
-        self.tags.iter().find_map(|tag| {
-            let (path, child) = entry
-                .children
-                .iter()
-                .enumerate()
-                .find(|(_, child)| child.tag == *tag)?;
-            let (attribute, (_, raw)) = child
-                .attributes
-                .iter()
-                .enumerate()
-                .find(|(_, (key, _))| key == "value")?;
-            let stored = raw
-                .parse::<f64>()
-                .ok()
-                .filter(|number| number.is_finite())?;
-            Some((
-                path,
-                attribute,
-                if self.rpm && stored > 0. {
-                    60. / stored
-                } else {
-                    stored
-                },
-            ))
-        })
+        let (path, child) = entry
+            .children
+            .iter()
+            .enumerate()
+            .find(|(_, child)| child.tag == self.tag)?;
+        let (attribute, (_, raw)) = child
+            .attributes
+            .iter()
+            .enumerate()
+            .find(|(_, (key, _))| key == "value")?;
+        let stored = raw
+            .parse::<f64>()
+            .ok()
+            .filter(|number| number.is_finite())?;
+        let value = if self.rpm && stored > 0. {
+            60. / stored
+        } else {
+            stored
+        };
+        Some((path, attribute, value))
     }
 
     fn at(self, x: Pixels, bounds: Bounds<Pixels>) -> String {
@@ -133,21 +157,40 @@ pub(crate) struct StatDrag {
     bounds: Bounds<Pixels>,
 }
 
+fn ensure_reload_animation_rate(info: &mut Node) -> bool {
+    if STATS[3].locate(info).is_some() {
+        return false;
+    }
+    let index = info
+        .children
+        .iter()
+        .position(|child| child.tag == "AnimReloadRate")
+        .unwrap_or_else(|| {
+            info.children.push(Node::new("AnimReloadRate"));
+            info.children.len() - 1
+        });
+    let rate = &mut info.children[index];
+    if let Some((_, value)) = rate.attributes.iter_mut().find(|(key, _)| key == "value") {
+        *value = "1".into();
+    } else {
+        rate.attributes.push(("value".into(), "1".into()));
+    }
+    true
+}
+
 impl Editor {
     pub(super) fn update_stat_drag(&mut self, x: Pixels, cx: &mut Context<Self>) {
         if let (Some(drag), Some(session)) = (&self.stat_drag, &mut self.input) {
             let next = drag.stat.at(x, drag.bounds);
             if session.text() != next {
                 session.set_value(next);
+                invalidate_drag_preview(&mut self.preview);
                 cx.notify();
             }
         }
     }
 
     pub(super) fn finish_stat_drag(&mut self, x: Option<Pixels>, cx: &mut Context<Self>) {
-        if self.stat_drag.is_none() {
-            return;
-        }
         if let Some(x) = x {
             self.update_stat_drag(x, cx);
         }
@@ -166,10 +209,7 @@ impl Editor {
             .get_mut(index)
             .context("Select a weapon")?
             .info;
-        if info.child("AnimReloadRate").is_none() {
-            let mut rate = Node::new("AnimReloadRate");
-            rate.attributes.push(("value".into(), "1".into()));
-            info.children.push(rate);
+        if ensure_reload_animation_rate(info) {
             self.dirty_entries.insert((false, index));
             self.preview = None;
             self.render_cache.clear();
@@ -207,7 +247,12 @@ impl Editor {
                 .text_color(rgb(theme_color(MUTED)))
                 .child(stat.label)
                 .child(if ordinal == 3 {
-                    control("add-reload-rate", "Enable reload animation speed")
+                    let label = if entry.child("AnimReloadRate").is_some() {
+                        "Repair reload animation speed"
+                    } else {
+                        "Enable reload animation speed"
+                    };
+                    control("add-reload-rate", label)
                         .on_click(cx.listener(|this, _, _, cx| {
                             let result = this.add_reload_animation_rate();
                             this.report(result, cx);
@@ -224,19 +269,12 @@ impl Editor {
             max: stat.max.max(stored).max(reference),
             ..stat
         };
-        let numeric = move |value: f64| {
-            if stat.rpm {
-                format!("{value:.0}")
-            } else {
-                number(value)
-            }
-        };
         let target = Target::Stat(path, attribute, stat.rpm);
         let active = self.input.as_ref().filter(|s| s.target == target);
-        let text = active.map_or_else(|| numeric(stored), |s| s.text().to_owned());
-        let displayed = text
-            .parse::<f64>()
-            .ok()
+        let text = active.map_or_else(|| stat.numeric(stored), |s| s.text().to_owned());
+        let displayed = active
+            .filter(|s| s.changed_field())
+            .and_then(|s| s.text().parse::<f64>().ok())
             .filter(|number| number.is_finite())
             .unwrap_or(stored);
         let span = (displayed / stat.max).clamp(0., 1.) as f32;
@@ -263,10 +301,12 @@ impl Editor {
                     {
                         return;
                     }
-                    this.begin_input(Target::Stat(path, attribute, stat.rpm), numeric(stored));
+                    this.begin_input(
+                        Target::Stat(path, attribute, stat.rpm),
+                        stat.numeric(stored),
+                    );
                     this.stat_drag = Some(StatDrag { stat, bounds });
                     this.update_stat_drag(event.position.x, cx);
-                    this.preview = None;
                     window.focus(&this.focus, cx);
                     cx.stop_propagation();
                     cx.notify();
@@ -342,17 +382,7 @@ impl Editor {
             )
             .into_any_element()
         };
-        let change = displayed - reference;
-        let delta = format!(
-            "{}{} vs {}",
-            if change > 0. { "+" } else { "" },
-            if stat.rpm {
-                format!("{change:.0}")
-            } else {
-                number(change)
-            },
-            preset_label
-        );
+        let delta = format!("{} vs {preset_label}", stat.delta(displayed, reference));
         div()
             .w_full()
             .max_w(px(550.))
@@ -373,8 +403,6 @@ impl Editor {
                     .child(slider)
                     .child(
                         value_field(4000 + ordinal, value, 132., Some(stat.unit))
-                            .bg(rgb(theme_color(INPUT)))
-                            .border_1()
                             .border_color(rgb(theme_color(if dragging { ACCENT } else { LINE })))
                             .font_family(MONO)
                             .text_size(px(15.))
@@ -382,7 +410,7 @@ impl Editor {
                     )
                     .child(
                         if let Some(raw) = self.preset_change(entry, &[path], Some(attribute)) {
-                            let reset = numeric(reference);
+                            let reset = stat.numeric(reference);
                             let tip = format!("{delta} · Reset to {reset} {}", stat.unit);
                             bare_control(("reset-stat", ordinal), "• Reset")
                                 .w(px(104.))
@@ -439,19 +467,12 @@ impl Editor {
                     ),
             );
         };
-        let preset = weapon_archetype(
-            self.project.as_ref().and_then(|(_, project)| {
-                (!self.selection.components)
-                    .then(|| {
-                        project
-                            .weapons
-                            .get(self.selection.selected)
-                            .and_then(|entry| entry.template)
-                    })
-                    .flatten()
-            }),
-            entry,
-        );
+        let weapon = self
+            .project
+            .as_ref()
+            .filter(|_| !self.selection.components)
+            .and_then(|(_, project)| project.weapons.get(self.selection.selected));
+        let preset = weapon_archetype(weapon.and_then(|w| w.template), entry);
         let header = div()
             .flex()
             .items_center()
@@ -482,12 +503,7 @@ impl Editor {
                             .child(entry.field("Model").to_owned()),
                     ),
             );
-        let specific_base = self.project.as_ref().and_then(|(_, project)| {
-            project
-                .weapons
-                .get(self.selection.selected)
-                .and_then(|entry| entry.base_weapon)
-        });
+        let specific_base = weapon.and_then(|w| w.base_weapon);
         let mut base = specific_base.map_or_else(|| preset.stats(), BaseWeapon::stats);
         if specific_base.is_none() {
             base[3] = 1.;
@@ -1238,9 +1254,7 @@ impl Editor {
                             ))
                         });
                 }
-                Appearance if cpu => {
-                    tools = tools.child("GPU effects are unavailable in CPU mode.")
-                }
+                Appearance => tools = tools.child("GPU effects are unavailable in CPU mode."),
                 Performance => {
                     tools = tools.child(
                         div()
@@ -1267,7 +1281,7 @@ impl Editor {
                 }
                 Animation => {
                     #[cfg(windows)]
-                    if !info.bone_tags.is_empty() && !info.device.starts_with("CPU") {
+                    if !info.bone_tags.is_empty() && !cpu {
                         tools = tools.child(
                             control(
                                 "load-clip",
@@ -1412,19 +1426,10 @@ impl Editor {
                         }
                     }
                 }
-                _ => {}
             }
             tools = tools.child(div().h(px(10.)).flex_shrink_0());
         }
-        let pane = div()
-            .w(px(if expanded { 320. } else { self.panes.width[1] }))
-            .flex_shrink_0()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .bg(rgb(theme_color(SIDEBAR)))
-            .border_l_1()
-            .border_color(rgb(theme_color(LINE)))
+        let pane = side_pane(if expanded { 320. } else { self.panes.width[1] })
             .child(header)
             .child(tools);
         let mut layout = div().flex().min_h_0();
@@ -1437,7 +1442,45 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bounds, Node, STATS, point, px, size};
+    use super::{BaseWeapon, Bounds, Node, STATS, ensure_reload_animation_rate, point, px, size};
+
+    #[test]
+    fn reload_rate_repair_preserves_existing_attributes_and_valid_values() {
+        for inner in [
+            "",
+            "<AnimReloadRate/>",
+            r#"<AnimReloadRate value="invalid"/>"#,
+            r#"<AnimReloadRate value="NaN"/>"#,
+            r#"<AnimReloadRate value="inf"/>"#,
+        ] {
+            let mut info = Node::parse(&format!("<Item>{inner}</Item>")).unwrap();
+            assert!(ensure_reload_animation_rate(&mut info));
+            assert_eq!(STATS[3].locate(&info), Some((0, 0, 1.)));
+            assert_eq!(info.children.len(), 1);
+            assert!(!ensure_reload_animation_rate(&mut info));
+        }
+        let mut info = Node::parse(r#"<Item><AnimReloadRate other="keep"/></Item>"#).unwrap();
+        assert!(ensure_reload_animation_rate(&mut info));
+        assert_eq!(info.children[0].attr("other"), Some("keep"));
+        assert_eq!(STATS[3].locate(&info), Some((0, 1, 1.)));
+        info.children[0].attributes[1].1 = "1.250000".into();
+        assert!(!ensure_reload_animation_rate(&mut info));
+        assert_eq!(info.children[0].attr("value"), Some("1.250000"));
+    }
+
+    #[test]
+    fn preset_delta_only_signs_visible_changes() {
+        let rpm = STATS[1];
+        let reference = BaseWeapon::LegacyAutoshotgun.stats()[1];
+        assert_eq!(rpm.numeric(reference), "163");
+        assert_eq!(rpm.delta(163., reference), "0");
+        assert_eq!(rpm.delta(reference, reference), "0");
+        assert_eq!(rpm.delta(165., reference), "+2");
+        assert_eq!(rpm.delta(162., reference), "-1");
+        assert_eq!(STATS[3].delta(1.001, 1.), "0");
+        assert_eq!(STATS[3].delta(0.999, 1.), "0");
+        assert_eq!(STATS[3].delta(1.05, 1.), "+0.05");
+    }
 
     #[test]
     fn slider_coordinates_and_stored_units_match_the_controls() {

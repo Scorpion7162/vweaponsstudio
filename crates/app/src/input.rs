@@ -137,7 +137,7 @@ impl Buffer {
                 .map_or(0, |(x, _)| x)
         }
     }
-    fn replace(&mut self, range: Option<Range<usize>>, text: &str) {
+    fn replace(&mut self, range: Option<Range<usize>>, text: &str) -> usize {
         let range = range
             .map(|r| self.bytes(r))
             .or_else(|| self.marked.take())
@@ -146,6 +146,7 @@ impl Buffer {
         let end = range.start + clean.len();
         self.text.replace_range(range, &clean);
         self.select(end, false);
+        clean.len()
     }
     fn navigate(&mut self, key: &str, ctrl: bool, shift: bool) -> bool {
         let r = self.range();
@@ -230,7 +231,7 @@ impl Session {
             .context("Enter fire rate in rounds per minute")?;
         let seconds = 60. / rpm;
         ensure!(
-            rpm.is_finite() && rpm > 0. && seconds.is_finite() && seconds >= 0.0000005,
+            seconds.is_finite() && seconds > 0.0000005,
             "Enter a positive fire rate within the supported range"
         );
         Ok(format!("{seconds:.6}").into())
@@ -397,10 +398,7 @@ impl Editor {
                 }
             }
             Reduction => {
-                ensure!(
-                    value.parse::<u8>().is_ok_and(|n| n < 100),
-                    "Enter a reduction between 0 and 99 percent"
-                );
+                parse_reduction(value).context("Enter a reduction between 0 and 99 percent")?;
                 self.textures.texture_reduction.clone_from(value);
             }
             Folder => {
@@ -471,13 +469,7 @@ impl Editor {
                 }
                 self.input = None;
             }
-            "up" | "down" if s.target == Filter => {
-                self.navigate_sidebar(&key.key);
-                window.prevent_default();
-                cx.stop_propagation();
-                cx.notify();
-                return true;
-            }
+            "up" | "down" if s.target == Filter => self.navigate_sidebar(&key.key),
             "enter" | "tab" => {
                 let search = s.target == Filter && key.key == "enter";
                 let next = if key.key == "tab" {
@@ -518,13 +510,16 @@ impl Editor {
             "v" if ctrl => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
                     s.checkpoint();
-                    s.buffer.replace(None, &text)
+                    s.buffer.replace(None, &text);
                 }
             }
             "s" | "e" | "f" | "," | "comma" if ctrl => {
                 if let Err(err) = self.commit_input() {
                     self.report(Err(err), cx);
                     return true;
+                }
+                if matches!(key.key.as_str(), "f" | "," | "comma") {
+                    self.start_job(cx);
                 }
                 return false;
             }
@@ -774,15 +769,15 @@ impl EntityInputHandler for Editor {
         if let Some(s) = &mut self.input {
             s.checkpoint();
             let b = &mut s.buffer;
-            let clean = text.replace(['\r', '\n', '\t'], "");
-            b.replace(r, &clean);
-            let start = b.caret - clean.len();
-            if !clean.is_empty() {
+            let inserted = b.replace(r, text);
+            let start = b.caret - inserted;
+            if inserted != 0 {
                 b.marked = Some(start..b.caret);
             }
             if let Some(sel) = selected {
-                b.anchor = start + byte(&clean, sel.start);
-                b.caret = start + byte(&clean, sel.end);
+                let clean = &b.text[start..b.caret];
+                b.anchor = start + byte(clean, sel.start);
+                b.caret = start + byte(clean, sel.end);
             }
             self.input_changed(cx);
         }
@@ -828,6 +823,16 @@ mod tests {
     use super::{Buffer, Session, Target};
 
     #[test]
+    fn fire_interval_must_remain_positive_after_rounding() {
+        let rpm = |value: &str| Session::new(Target::Stat(0, 0, true), value.into());
+        for value in ["0", "-1", "NaN", "inf", "120000000", "120000001"] {
+            assert!(rpm(value).stored_value().is_err(), "{value}");
+        }
+        assert_eq!(rpm("119999999").stored_value().unwrap(), "0.000001");
+        assert_eq!(rpm("600").stored_value().unwrap(), "0.100000");
+    }
+
+    #[test]
     fn cut_preserves_selection_for_undo() {
         let mut s = Session::new(Target::Filter, "héllo".into());
         assert_eq!(s.cut().as_deref(), Some("héllo"));
@@ -856,7 +861,11 @@ mod tests {
             s.checkpoint();
             s.buffer.replace(None, "a");
         }
-        assert_eq!(s.undo.len(), 32);
+        for _ in 0..32 {
+            s.restore(false);
+        }
+        assert_eq!(s.text(), "differentaaaaaaaa");
+        assert!(s.undo.is_empty());
     }
 
     #[test]

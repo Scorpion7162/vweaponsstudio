@@ -16,7 +16,6 @@ pub enum Panel {
     Animation,
     Performance,
 }
-#[derive(Clone)]
 pub struct Viewer {
     pub panel: Option<Panel>,
     pub detail: Option<usize>,
@@ -37,6 +36,56 @@ pub struct Viewer {
     pub pending: bool,
     pub dirty: bool,
     backend: Arc<Mutex<Backend>>,
+}
+impl Viewer {
+    fn new(
+        path: PathBuf,
+        options: Options,
+        report: Report,
+        frame: Arc<RenderImage>,
+        backend: Arc<Mutex<Backend>>,
+    ) -> Self {
+        Self {
+            path,
+            options,
+            report,
+            frame,
+            panel: None,
+            detail: None,
+            clips: Default::default(),
+            clip: 0,
+            playing: false,
+            scale: 1.,
+            average_ms: 16.,
+            tick: false,
+            paused: Default::default(),
+            start: std::time::Instant::now(),
+            expanded: false,
+            drag: None,
+            pending: false,
+            dirty: false,
+            backend,
+        }
+    }
+
+    pub fn textures_changed(&mut self) {
+        self.options.texture_revision = self.options.texture_revision.wrapping_add(1);
+        self.dirty = true;
+    }
+
+    fn clear_parts(&mut self) {
+        self.options.hidden.clear();
+        self.options.pick = None;
+        self.detail = None;
+        self.report.picked = None;
+    }
+
+    fn sync_lod(&mut self) {
+        // Part indices belong to the resolved mesh, even when LOD is automatic.
+        if self.options.resolved_lod(&self.report.available) != Some(self.report.lod) {
+            self.clear_parts();
+        }
+    }
 }
 fn render(backend: &Mutex<Backend>, path: PathBuf, o: Options) -> Result<(Report, PixelsPreview)> {
     let mut b = backend
@@ -159,7 +208,10 @@ impl Editor {
         };
         self.status = "Saving texture…".into();
         self.job = Some(Box::new(move || {
-            Ok(JobResult::Textures(project.apply_resize(&folder, v.plan)?))
+            Ok(JobResult::Textures(
+                project.apply_resize(&folder, v.plan)?,
+                true,
+            ))
         }));
         Ok(())
     }
@@ -213,27 +265,13 @@ impl Editor {
                 }
                 let (report, img) = render(&backend, path.clone(), options.clone())?;
                 let _ = save_thumbnail(&folder, &img);
-                Visual::Model(Box::new(Viewer {
+                Visual::Model(Box::new(Viewer::new(
                     path,
                     options,
                     report,
-                    frame: native_image(img)?,
-                    panel: None,
-                    detail: None,
-                    clips: Default::default(),
-                    clip: 0,
-                    playing: false,
-                    scale: 1.,
-                    average_ms: 16.,
-                    tick: false,
-                    paused: Default::default(),
-                    start: std::time::Instant::now(),
-                    expanded: false,
-                    drag: None,
-                    pending: false,
-                    dirty: false,
+                    native_image(img)?,
                     backend,
-                }))
+                )))
             };
             Ok(JobResult::Visual(generation, view))
         }));
@@ -249,6 +287,7 @@ impl Editor {
     }
     pub fn redraw(&mut self, cx: &mut Context<Self>) {
         let Some(v) = self.viewer() else { return };
+        v.sync_lod();
         if v.pending {
             v.dirty = true;
             return;
@@ -278,7 +317,12 @@ impl Editor {
                 let dirty = std::mem::take(&mut v.dirty);
                 match result {
                     Ok((report, img)) => {
-                        if picking {
+                        // The user could still interact with the old list while rendering.
+                        if v.report.lod != report.lod {
+                            v.clear_parts();
+                        }
+                        if picking && v.options.resolved_lod(&report.available) == Some(report.lod)
+                        {
                             v.detail = report.picked;
                             v.panel = Some(Panel::Meshes);
                         }
@@ -312,11 +356,11 @@ impl Editor {
     }
     pub fn screenshot(&mut self) -> Result<()> {
         let v = self.viewer().context("Open a model")?;
+        v.sync_lod();
         let backend = v.backend.clone();
         let path = v.path.clone();
         let mut opts = v.options.clone();
         opts.size = [3840, 2160];
-        opts.transient = true;
         self.pick(
             || {
                 let dialog = rfd::FileDialog::new()
@@ -405,23 +449,26 @@ impl Editor {
             .detach();
         }
         // GPUI keeps each RenderImage in the sprite atlas until explicitly removed.
-        let mut images = match &self.visual {
-            Some(Visual::Model(v)) => vec![v.frame.clone()],
-            Some(Visual::Compare(v)) => vec![v.before.clone(), v.after.clone()],
-            None => Vec::new(),
+        let active = match &self.visual {
+            Some(Visual::Model(v)) => [Some(&v.frame), None],
+            Some(Visual::Compare(v)) => [Some(&v.before), Some(&v.after)],
+            None => [None, None],
         };
-        if let Some(pin) = &self.tools.pinned
-            && !images.iter().any(|im| Arc::ptr_eq(im, pin))
-        {
-            images.push(pin.clone());
-        }
-        for old in std::mem::replace(&mut self.displayed_images, images) {
+        let images = active.into_iter().flatten().chain(&self.tools.pinned);
+        self.displayed_images.retain(|old| {
+            let keep = images.clone().any(|new| Arc::ptr_eq(new, old));
+            if !keep {
+                let _ = window.drop_image(old.clone());
+            }
+            keep
+        });
+        for image in images {
             if !self
                 .displayed_images
                 .iter()
-                .any(|new| Arc::ptr_eq(new, &old))
+                .any(|old| Arc::ptr_eq(old, image))
             {
-                let _ = window.drop_image(old);
+                self.displayed_images.push(image.clone());
             }
         }
         if visible && let Some(v) = self.viewer() {
@@ -562,7 +609,66 @@ fn save_png(
 
 #[cfg(test)]
 mod tests {
-    use super::{PixelsPreview, Result, save_png};
+    use super::{Options, PixelsPreview, Report, Result, Viewer, native_image, save_png};
+
+    #[test]
+    fn automatic_lod_clears_only_the_previous_mesh_selection() -> Result<()> {
+        let options = Options {
+            hidden: vec![0],
+            pick: Some([0., 0.]),
+            zoom: 0.8,
+            ..Default::default()
+        };
+        let report = Report {
+            picked: Some(0),
+            available: vec![0, 2],
+            lod: 0,
+            ..Default::default()
+        };
+        let frame = native_image(PixelsPreview {
+            width: 1,
+            height: 1,
+            pixels: vec![0; 4],
+            bytes: 4,
+        })?;
+        let mut viewer = Viewer::new(
+            Default::default(),
+            options,
+            report,
+            frame,
+            Default::default(),
+        );
+        viewer.detail = Some(0);
+        viewer.sync_lod();
+        assert_eq!(viewer.options.hidden, [0]);
+        assert_eq!(viewer.detail, Some(0));
+        viewer.options.zoom = 0.6;
+        viewer.sync_lod();
+        assert!(viewer.options.hidden.is_empty());
+        assert_eq!(viewer.options.pick, None);
+        assert_eq!(viewer.report.picked, None);
+        assert_eq!(viewer.detail, None);
+        Ok(())
+    }
+
+    #[test]
+    fn recent_summary_detects_replacements_with_preserved_time_and_length() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("project.json");
+        let cache = folder.path().join("test.summary");
+        let summary = || super::cached_summary(folder.path(), &cache);
+        std::fs::write(&path, r#"{"version":1,"name":"Old","weapons":[]}"#)?;
+        let time = path.metadata()?.modified()?;
+        assert_eq!(summary()?.0, "Old");
+        assert!(cache.is_file());
+        std::fs::write(&path, r#"{"version":1,"name":"New","weapons":[]}"#)?;
+        std::fs::File::options()
+            .write(true)
+            .open(path)?
+            .set_modified(time)?;
+        assert_eq!(summary()?.0, "New");
+        Ok(())
+    }
 
     #[test]
     fn png_roundtrip() -> Result<()> {
@@ -574,18 +680,26 @@ mod tests {
             bytes: 4,
             pixels: vec![125, 16, 32, 255],
         };
+        let second = PixelsPreview {
+            pixels: vec![9, 231, 78, 96],
+            ..frame
+        };
         save_png(&dest, frame.clone(), 1, |_| unreachable!())?;
         assert_eq!(image::open(&dest)?.to_rgba8().into_raw(), frame.pixels);
-        assert!(save_png(&dest, frame.clone(), 1, |_| unreachable!()).is_err());
+        assert!(save_png(&dest, second.clone(), 1, |_| unreachable!()).is_err());
+        assert_eq!(image::open(&dest)?.to_rgba8().into_raw(), frame.pixels);
         let aborted = folder.path().join("aborted.png");
         assert!(save_png(&aborted, frame.clone(), 2, |_| anyhow::bail!("lost device")).is_err());
         assert!(!aborted.exists());
         let two = folder.path().join("two.png");
-        save_png(&two, frame.clone(), 2, |_| Ok(frame.clone()))?;
-        assert_eq!(
-            image::open(two)?.to_rgba8().into_raw(),
-            frame.pixels.repeat(2)
-        );
+        save_png(&two, frame.clone(), 2, |index| {
+            assert_eq!(index, 1);
+            Ok(second.clone())
+        })?;
+        let decoded = image::open(two)?.into_rgba8();
+        assert_eq!(decoded.dimensions(), (1, 2));
+        assert_eq!(decoded.get_pixel(0, 0).0.as_slice(), frame.pixels);
+        assert_eq!(decoded.get_pixel(0, 1).0.as_slice(), second.pixels);
         assert!(save_png(&dest.with_extension("ydr"), frame, 1, |_| unreachable!()).is_err());
         Ok(())
     }
@@ -596,15 +710,17 @@ fn texture_cache() -> Option<PathBuf> {
 }
 #[cfg(windows)]
 impl Editor {
+    fn pick_codewalker_dll() -> Option<PathBuf> {
+        rfd::FileDialog::new()
+            .set_title("Choose CodeWalker.Core.dll from your trusted CodeWalker installation")
+            .add_filter("CodeWalker Core", &["dll"])
+            .pick_file()
+    }
+
     pub fn import_library(&mut self) -> Result<()> {
         self.pick(
             || {
-                let dll = rfd::FileDialog::new()
-                    .set_title(
-                        "Choose CodeWalker.Core.dll from your trusted CodeWalker installation",
-                    )
-                    .add_filter("CodeWalker Core", &["dll"])
-                    .pick_file()?;
+                let dll = Self::pick_codewalker_dll()?;
                 let game = rfd::FileDialog::new()
                     .set_title("Choose the GTA V Legacy folder containing GTA5.exe")
                     .pick_folder()?;
@@ -663,10 +779,7 @@ impl Editor {
             },
         )
     }
-}
 
-#[cfg(windows)]
-impl Editor {
     pub fn load_clip(&mut self) -> Result<()> {
         let v = self.viewer().context("Open a model")?;
         let owner = Arc::downgrade(&v.backend);
@@ -682,13 +795,7 @@ impl Editor {
                 let path = rfd::FileDialog::new()
                     .add_filter("Animation", &["ycd"])
                     .pick_file()?;
-                let dll = rfd::FileDialog::new()
-                    .set_title(
-                        "Choose CodeWalker.Core.dll from your trusted CodeWalker installation",
-                    )
-                    .add_filter("CodeWalker Core", &["dll"])
-                    .pick_file()?;
-                Some((path, dll))
+                Some((path, Self::pick_codewalker_dll()?))
             },
             move |editor, (path, dll)| {
                 ensure!(
@@ -699,10 +806,7 @@ impl Editor {
                 );
                 editor.job = Some(Box::new(move || {
                     let clips = load_animation(&path, &dll, &tags)?;
-                    ensure!(
-                        !clips.is_empty() && clips.iter().all(|c| !c.is_empty()),
-                        "No matching animation tracks"
-                    );
+                    ensure!(!clips.is_empty(), "No matching animation tracks");
                     Ok(JobResult::DialogCompleted(Box::new(move |editor| {
                         let v = editor.viewer().context("Preview closed")?;
                         ensure!(owner.ptr_eq(&Arc::downgrade(&v.backend)), "Preview changed");
@@ -747,7 +851,7 @@ fn load_animation(
     *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, clips.clone()));
     Ok(clips)
 }
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn parse_clips(mut data: &[u8]) -> Result<Vec<Vec<vweapons_renderer::Pose>>> {
     let mut clips = Vec::new();
     let mut remaining = 120_000;
@@ -839,43 +943,72 @@ fn bridge(
     Ok(text)
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod bridge_tests {
-    use super::bridge;
+    use super::parse_clips;
+
     #[test]
     fn binary_frames_are_bounded() -> anyhow::Result<()> {
         let mut sample = vec![1, 0, 0, 0, 1, 0, 0, 0, 42, 0, 1];
         for v in [0f32, 0., 0., 1.] {
             sample.extend(v.to_le_bytes());
         }
-        assert_eq!(
-            super::parse_clips(&sample)?[0][0][0],
-            (42, 1, [0., 0., 0., 1.])
-        );
-        assert!(super::parse_clips(&sample[..26]).is_err());
+        assert_eq!(parse_clips(&sample)?[0][0][0], (42, 1, [0., 0., 0., 1.]));
+        assert!(parse_clips(&sample[..26]).is_err());
         sample[0] = 0;
-        assert!(super::parse_clips(&sample).is_err());
+        assert!(parse_clips(&sample).is_err());
+        assert!(parse_clips(&sample[..8]).is_err());
         Ok(())
     }
-    use anyhow::{Context, Result};
-    use std::path::PathBuf;
+
+    fn clip_bytes(frames: u32, tracks: u32) -> Vec<u8> {
+        let mut bytes = frames.to_le_bytes().to_vec();
+        bytes.extend(tracks.to_le_bytes());
+        // Supply the full payload so a truncation error cannot mask a missing limit.
+        bytes.resize(8 + (frames * tracks) as usize * 19, 0);
+        bytes
+    }
+
     #[test]
-    #[ignore = "requires CodeWalker, Legacy, a YCD and a local stream"]
-    fn archive_and_animation() -> Result<()> {
+    fn clip_dimensions_and_total_samples_are_bounded() -> anyhow::Result<()> {
+        assert_eq!(parse_clips(&clip_bytes(3600, 1))?[0].len(), 3600);
+        assert!(parse_clips(&clip_bytes(3601, 1)).is_err());
+        assert!(parse_clips(&clip_bytes(1, 0)).is_err());
+        assert_eq!(parse_clips(&clip_bytes(1, 3072))?[0][0].len(), 3072);
+        assert!(parse_clips(&clip_bytes(1, 3073)).is_err());
+
+        let mut data = clip_bytes(3000, 20).repeat(2);
+        assert_eq!(parse_clips(&data)?.len(), 2);
+        data.extend(clip_bytes(1, 1));
+        assert!(parse_clips(&data).is_err());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a GPU, trusted CodeWalker DLL (VWS_CODEWALKER), GTA V Legacy (VWS_GAME), a YCD with a root track (VWS_CLIP), VWS_TEST_EXE and VWS_TEST_STREAM with a missing Legacy map"]
+    fn archive_and_animation() -> anyhow::Result<()> {
+        use super::bridge;
+        use anyhow::Context;
+        use std::path::PathBuf;
+
         let var = |key: &str| {
             std::env::var_os(key)
+                .filter(|value| !value.is_empty())
                 .map(PathBuf::from)
-                .context("Missing integration fixture")
+                .with_context(|| format!("Set {key} for the CodeWalker integration test"))
         };
         let dll = var("VWS_CODEWALKER")?;
         let game = var("VWS_GAME")?;
         let clip = var("VWS_CLIP")?;
+        let exe = var("VWS_TEST_EXE")?;
+        let stream = var("VWS_TEST_STREAM")?;
         let result = bridge(
             &dll,
             include_str!("animation.ps1"),
             &[("VWS_CLIP", clip.as_os_str()), ("VWS_TAGS", "0".as_ref())],
         )?;
-        assert!(!super::parse_clips(&result)?.is_empty());
+        assert!(!parse_clips(&result)?.is_empty());
         let staging = tempfile::tempdir()?;
         let result = bridge(
             &dll,
@@ -888,9 +1021,12 @@ mod bridge_tests {
         let count = std::str::from_utf8(&result)?.trim().parse::<usize>()?;
         assert!(count > 0);
         vweapons_core::Mesh::index_library(staging.path())?;
-        let mut session = vweapons_renderer::Session::with_executable(var("VWS_TEST_EXE")?);
+        let index: std::collections::BTreeMap<String, String> =
+            serde_json::from_slice(&std::fs::read(staging.path().join("textures.json"))?)?;
+        let mut session = vweapons_renderer::Session::with_executable(exe);
         let mut rendered = 0;
-        for entry in walkdir::WalkDir::new(var("VWS_TEST_STREAM")?) {
+        let mut resolved_map = None;
+        for entry in walkdir::WalkDir::new(stream) {
             let entry = entry?;
             if !entry
                 .path()
@@ -899,11 +1035,21 @@ mod bridge_tests {
             {
                 continue;
             }
-            let options = vweapons_renderer::Options {
-                library: Some(staging.path().to_owned()),
+            let mut options = vweapons_renderer::Options {
                 size: [257, 240],
                 ..Default::default()
             };
+            let missing = if resolved_map.is_none() {
+                let (local, _) = session.render(entry.path().to_owned(), options.clone())?;
+                assert!(!local.device.starts_with("CPU"), "{}", local.device);
+                local
+                    .missing
+                    .into_iter()
+                    .find(|name| index.contains_key(name))
+            } else {
+                None
+            };
+            options.library = Some(staging.path().to_owned());
             let (report, _) = session.render(entry.path().to_owned(), options)?;
             assert!(
                 report.missing.is_empty(),
@@ -912,11 +1058,22 @@ mod bridge_tests {
                 report.missing
             );
             assert!(!report.device.starts_with("CPU"));
+            if let Some(name) = missing {
+                assert!(
+                    report.materials.iter().any(|m| m.maps.contains(&name)),
+                    "{} lost its reference to {name}",
+                    entry.path().display()
+                );
+                resolved_map = Some(name);
+            }
             rendered += 1;
         }
         assert!(rendered > 0);
+        let name = resolved_map.context(
+            "VWS_TEST_STREAM must include a YDR missing a map supplied by the Legacy library",
+        )?;
         eprintln!(
-            "Verified {count} archived dictionaries and {rendered} GPU models with all maps resolved"
+            "Verified {count} archived dictionaries and {rendered} GPU models with all maps resolved, including {name} from the library"
         );
         Ok(())
     }
@@ -926,10 +1083,14 @@ pub fn recent_summary(folder: &std::path::Path) -> Result<(String, usize)> {
     let Some(path) = thumb_path(folder).map(|p| p.with_extension("summary")) else {
         return WeaponPackProject::summary(folder);
     };
+    cached_summary(folder, &path)
+}
+
+fn cached_summary(folder: &std::path::Path, path: &std::path::Path) -> Result<(String, usize)> {
     let stamp = project_tools::stamp(folder);
     if stamp.is_some()
         && path.metadata().is_ok_and(|m| m.len() < 65536)
-        && let Ok(bytes) = std::fs::read(&path)
+        && let Ok(bytes) = std::fs::read(path)
         && let Ok((old, summary)) =
             serde_json::from_slice::<(project_tools::Stamp, (String, usize))>(&bytes)
         && old == stamp
@@ -939,6 +1100,7 @@ pub fn recent_summary(folder: &std::path::Path) -> Result<(String, usize)> {
     let summary = WeaponPackProject::summary(folder)?;
     if let Some(parent) = path.parent()
         && stamp.is_some()
+        && project_tools::stamp(folder) == stamp
         && std::fs::create_dir_all(parent).is_ok()
         && let Ok(mut temp) = tempfile::NamedTempFile::new_in(parent)
         && serde_json::to_writer(&mut temp, &(stamp, &summary)).is_ok()

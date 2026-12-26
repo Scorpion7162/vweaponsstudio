@@ -14,6 +14,9 @@ function Invoke-StudioTest([string]$Path,[string]$Arguments) {
 $binary = Join-Path $install 'vweapons-studio.exe'
 $uninstaller = Join-Path $install 'unins000.exe'
 $sentinel = Join-Path $install 'user-data.txt'
+function Assert-StudioUserData {
+    if (![IO.File]::ReadAllText($sentinel).Equals('keep')) { throw "User data changed" }
+}
 try {
     if ($WithBaseline) {
         $old = Join-Path $root "baseline.exe"
@@ -45,15 +48,16 @@ try {
             }
         }
         if ($version -eq '0.2.2') {
-            Set-Content -LiteralPath $sentinel 'keep'
+            [IO.File]::WriteAllText($sentinel, 'keep')
             if (!$WithBaseline) { Set-Content -LiteralPath $binary 'stale payload' }
         }
-        if ((Get-Content $sentinel) -ne 'keep') { throw "User data changed" }
+        Assert-StudioUserData
     }
 } finally {
     if (Test-Path $uninstaller) { Invoke-StudioTest $uninstaller '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' }
 }
-if ((Test-Path $classes) -or (Test-Path $binary) -or !(Test-Path $sentinel)) { throw "Uninstall failed" }
+if ((Test-Path $classes) -or (Test-Path $binary)) { throw "Uninstall failed" }
+Assert-StudioUserData
 $resolvedRoot = (Resolve-Path -LiteralPath $root).Path
 if ([IO.Path]::GetDirectoryName($resolvedRoot) -eq (Resolve-Path $tempDir).Path -and [IO.Path]::GetFileName($resolvedRoot) -match '^vws-smoke-[0-9a-f-]{36}$') {
     Remove-Item -LiteralPath $resolvedRoot -Recurse -Force
