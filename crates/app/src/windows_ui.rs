@@ -208,6 +208,7 @@ pub(super) fn drive(handle: gpui::AnyWindowHandle, cx: &mut Context<Editor>) {
     cx.spawn(async move |this, cx| {
         let root = std::env::current_dir().unwrap();
         let mut stage = 0;
+        let mut checked_pack = false;
         // Optional idle windows for comparing settled memory and handle counts.
         let settle = std::env::var("VWS_DIALOG_SETTLE_MS")
             .ok()
@@ -476,6 +477,31 @@ pub(super) fn drive(handle: gpui::AnyWindowHandle, cx: &mut Context<Editor>) {
                     return;
                 }
                 fs::write(root.join("stage"), stage.to_string()).unwrap();
+                if stage == 23 && !checked_pack {
+                    checked_pack = true;
+                    assert_eq!(e.textures.limits, vweapons_core::TextureLimits::default());
+                    e.dialogs.menu = Some(Menu::YtdConfirmation);
+                    cx.notify();
+                    return;
+                }
+                if stage == 23 {
+                    let bounds = gpui::Bounds {
+                        origin: gpui::point(gpui::px(0.), gpui::px(0.)),
+                        size: gpui::size(gpui::px(96.), gpui::px(32.)),
+                    };
+                    for (index, x) in [78., 18., 38.].into_iter().enumerate() {
+                        e.textures.limit_drag = Some((index, bounds));
+                        e.slide_limit(gpui::px(x), cx);
+                    }
+                    let limits = e.textures.limits;
+                    assert_eq!(
+                        (limits.main, limits.specular, limits.normal),
+                        (4096, 64, 256)
+                    );
+                    e.textures.limit_drag = None;
+                    e.textures.limits = Default::default();
+                    e.dialogs.menu = None;
+                }
                 if stage == 21
                     && let Some(panel) = panels.next()
                 {

@@ -51,7 +51,24 @@ impl Editor {
         let item = bare_control(label, "")
             .gap_2()
             .child(icon(glyph).when(accent, |icon| icon.text_color(rgb(theme_color(CANVAS)))))
-            .child(label);
+            .child(label)
+            .when(menu == Menu::YtdConfirmation, |item| {
+                item.bg(rgb(theme_color(INPUT)))
+                    .border_1()
+                    .border_color(rgb(theme_color(if self.dialogs.menu == Some(menu) {
+                        ACCENT
+                    } else {
+                        LINE
+                    })))
+                    .tooltip(|_, cx| {
+                        cx.new(|_| {
+                            FullValueTooltip(
+                                "Resize, compress and generate mipmaps for the entire pack".into(),
+                            )
+                        })
+                        .into()
+                    })
+            });
         let trigger = (if accent {
             primary(item)
         } else {
@@ -70,7 +87,8 @@ impl Editor {
             cx.notify();
         }));
         let owner = match self.dialogs.menu {
-            Some(Menu::Preview | Menu::YtdConfirmation) => Menu::Preview,
+            Some(Menu::Preview) => Menu::Preview,
+            Some(Menu::YtdConfirmation) => Menu::YtdConfirmation,
             Some(Menu::File | Menu::Import | Menu::Resources | Menu::Edit | Menu::Help) => {
                 Menu::File
             }
@@ -90,7 +108,7 @@ impl Editor {
                 .border_1()
                 .border_color(rgb(theme_color(LINE)))
                 .when(self.dialogs.menu == Some(Menu::YtdConfirmation), |p| {
-                    p.w(px(360.)).p_4()
+                    p.w(px(400.)).p_3()
                 })
                 .when(self.dialogs.menu == Some(Menu::Resources), |p| {
                     p.w(px(520.))
@@ -257,7 +275,7 @@ impl Editor {
                     this.show(Drawer::Validation);
                     Ok(())
                 }, cx))
-                .child(control("open-ytd-tools", "Optimise all YTDs").on_click(cx.listener(|this, _, _, cx| {
+                .child(control("open-ytd-tools", "Optimise pack…").on_click(cx.listener(|this, _, _, cx| {
                     this.dialogs.menu = Some(Menu::YtdConfirmation);
                     cx.notify();
                 })))
@@ -336,7 +354,7 @@ impl Editor {
                 .is_some_and(input::Session::changed_field)
     }
     pub(super) fn toolbar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let compact = window.viewport_size().width < px(1050.) && self.project.is_some();
+        let compact = window.viewport_size().width < px(1220.) && self.project.is_some();
         let mut bar = div()
             .h(px(44.))
             .px_2()
@@ -363,7 +381,8 @@ impl Editor {
         if self.project.is_some() {
             bar = bar
                 .child(self.menu_button(Menu::File, "File", "folder", cx))
-                .child(self.menu_button(Menu::Preview, "View", "code", cx));
+                .child(self.menu_button(Menu::Preview, "View", "code", cx))
+                .child(self.menu_button(Menu::YtdConfirmation, "Optimise pack", "refresh", cx));
             for (redo, label, symbol, key) in [(false, "Undo", "↶", "Z"), (true, "Redo", "↷", "Y")]
             {
                 let enabled = !self.transferring
@@ -403,7 +422,7 @@ impl Editor {
                 modes = modes.child(
                     control(label, label)
                         .h(px(33.))
-                        .px_3()
+                        .when(!compact, |item| item.px_3())
                         .when(self.advanced == advanced, |item| {
                             item.bg(rgb(theme_color(HOVER)))
                                 .text_color(rgb(theme_color(ACCENT)))

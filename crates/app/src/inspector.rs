@@ -108,6 +108,14 @@ impl Editor {
                         .text_color(rgb(theme_color(MUTED)))
                         .child(self.status.clone()),
                 );
+            list = list.child(
+                button("inspector-optimise-pack", "refresh", "Optimise pack").on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.dialogs.menu = Some(Menu::YtdConfirmation);
+                        cx.notify();
+                    }),
+                ),
+            );
             let count = self.textures.texture_entries.len();
             if count > 0 {
                 list = list.child(
@@ -115,9 +123,9 @@ impl Editor {
                         "toggle-batch",
                         "refresh",
                         if self.textures.batch_options_open {
-                            "Hide batch settings"
+                            "Hide file settings"
                         } else {
-                            "Batch optimisation…"
+                            "Optimise this file…"
                         },
                     )
                     .on_click(cx.listener(|this, _, _, cx| {

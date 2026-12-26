@@ -52,7 +52,7 @@ To edit a pack you already have, choose **Import existing resource** and select 
 
 - **Organise a pack.** Right-click a class or group to make a folder, then drag weapons into it. Right-click a weapon to change its class.
 - **Check before exporting.** Choose **View → Validate project** to look for issues such as missing textures.
-- **Optimise textures.** Open **Textures** on a model or texture file to work on a single texture. Use **View → Optimise all YTDs** for the whole pack. The app backs up the original files.
+- **Optimise textures.** Open **Textures** on a model or texture file to work on a single texture. Click **Optimise pack** next to **View** on the main toolbar or in the texture inspector, then **Optimise all** to process YTDs and embedded YDR textures. The checked 1K preset caps main textures at 1024 × 1024 and specular and normal maps at 128 × 128. Pick 512 or 2K, or adjust the three sliders independently. Sizes halve until they fit, preserving proportions without upscaling. Names such as `_s` and `_spec` identify specular maps, while `_n`, `_normal` and `_bump` identify normals. Other names use the main limit. Pack optimisation uses DXT5 for main textures and DXT1 (without alpha) for specular and normal maps. It automatically fills missing mip levels down to the last complete 4 × 4 block. The app keeps the original files in `.texture-backups`.
 
 ## Editing and recovery
 

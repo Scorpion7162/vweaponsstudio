@@ -449,7 +449,7 @@ fn zip_keeps_asset_boundaries_and_aborts_on_missing_input() -> Result<()> {
     let start = zip.len() - files.len();
     for (index, (name, expected)) in files.into_iter().enumerate() {
         let mut file = zip.by_index(start + index)?;
-        assert_eq!(file.name(), format!("stream/{name}"));
+        assert_eq!(file.name()?, format!("stream/{name}"));
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         assert!(bytes == expected, "Wrong payload for {name}");

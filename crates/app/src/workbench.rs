@@ -1599,6 +1599,15 @@ impl Render for Editor {
             }))
             .on_key_down(cx.listener(Self::key))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if this.textures.limit_drag.is_some() {
+                    if event.pressed_button == Some(MouseButton::Left)
+                        && this.dialogs.menu == Some(Menu::YtdConfirmation)
+                    {
+                        this.slide_limit(event.position.x, cx);
+                        return;
+                    }
+                    this.textures.limit_drag = None;
+                }
                 if let Some(s) = &mut this.input
                     && s.dragging
                 {
@@ -1639,12 +1648,14 @@ impl Render for Editor {
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                    this.textures.limit_drag = None;
                     this.finish_numeric_drag(Some(event.position.x), cx);
                 }),
             )
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                    this.textures.limit_drag = None;
                     if let Some(crate::visual::Visual::Compare(v)) = &mut this.visual {
                         v.drag = None;
                     }

@@ -45,48 +45,206 @@ impl Editor {
                 .child("Enter 0 to keep the dimensions. Other percentages use an available smaller mip."))
     }
 
+    fn resolution_slider(
+        id: impl Into<ElementId>,
+        role: Option<usize>,
+        step: u8,
+        max: u8,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
+        let measured = bounds.clone();
+        div()
+            .id(id)
+            .w_full()
+            .h(px(32.))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    if let Some(index) = role {
+                        this.textures.limit_drag = Some((index, bounds.get()));
+                        this.slide_limit(event.position.x, cx);
+                        cx.stop_propagation();
+                    } else if let Some(crate::visual::Visual::Compare(v)) = &mut this.visual {
+                        v.drag = Some(bounds.get());
+                        this.slide_resize(event.position.x, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |b, _, window, _| {
+                        measured.set(b);
+                        let travel = b.size.width - px(16.);
+                        if travel <= px(0.) {
+                            return;
+                        }
+                        let origin = b.origin + point(px(8.), b.size.height / 2.);
+                        let at = |i: u8| travel * (i as f32 / max.max(1) as f32);
+                        for (width, color) in [(travel, LINE), (at(step), ACCENT)] {
+                            window.paint_quad(fill(
+                                Bounds {
+                                    origin: origin - point(px(0.), px(2.)),
+                                    size: size(width, px(4.)),
+                                },
+                                rgb(theme_color(color)),
+                            ));
+                        }
+                        for i in 0..=max {
+                            let r = px(if i == step { 8. } else { 3. });
+                            window.paint_quad(fill(
+                                Bounds {
+                                    origin: origin + point(at(i) - r, -r),
+                                    size: size(r * 2., r * 2.),
+                                },
+                                rgb(theme_color(if i <= step { ACCENT } else { MUTED })),
+                            ));
+                        }
+                    },
+                )
+                .size_full(),
+            )
+    }
+
+    pub(crate) fn slide_limit(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        let Some((index, bounds)) = self.textures.limit_drag else {
+            return;
+        };
+        let fraction = ((x - bounds.origin.x - px(8.)) / (bounds.size.width - px(16.)).max(px(1.)))
+            .clamp(0., 1.);
+        let value = 32u16 << (fraction * 8.).round() as u8;
+        let limits = &mut self.textures.limits;
+        let slot = match index {
+            0 => &mut limits.main,
+            1 => &mut limits.specular,
+            _ => &mut limits.normal,
+        };
+        if *slot != value {
+            *slot = value;
+            cx.notify();
+        }
+    }
+
     pub(in crate::workbench) fn ytd_confirmation(&self, cx: &mut Context<Self>) -> Div {
-        let count = self.ytd_assets().count();
-        let valid = parse_reduction(&self.textures.texture_reduction).is_some();
-        let enabled = valid && count > 0 && !self.busy && !self.transferring;
+        use vweapons_core::TextureLimits;
+        let count = self.pack_texture_assets().count();
+        let enabled = count > 0 && !self.busy && !self.transferring;
+        let limits = self.textures.limits;
+        let mut presets = div().flex().gap_2();
+        for (index, (label, preset)) in [
+            (
+                "512",
+                TextureLimits {
+                    main: 512,
+                    specular: 64,
+                    normal: 64,
+                },
+            ),
+            ("1K suggested", TextureLimits::default()),
+            (
+                "2K",
+                TextureLimits {
+                    main: 2048,
+                    specular: 256,
+                    normal: 256,
+                },
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            presets = presets.child(
+                bare_control(("pack-preset", index), "")
+                    .h(px(32.))
+                    .px_2()
+                    .gap_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(theme_color(if limits == preset {
+                        ACCENT
+                    } else {
+                        LINE
+                    })))
+                    .when(limits == preset, |row| {
+                        row.child(icon("check").text_color(rgb(theme_color(ACCENT))))
+                    })
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.textures.limits = preset;
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut sliders = div().flex().flex_col();
+        for (index, (label, value)) in [
+            ("Main texture · DXT5", limits.main),
+            ("Specular · DXT1", limits.specular),
+            ("Normal · DXT1", limits.normal),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sliders = sliders
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .child(label)
+                        .child(format!("{value} × {value}")),
+                )
+                .child(Self::resolution_slider(
+                    ("pack-resolution", index),
+                    Some(index),
+                    value.ilog2() as u8 - 5,
+                    8,
+                    cx,
+                ));
+        }
         div()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_2()
             .child(
                 div()
                     .text_size(px(16.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Optimise all YTDs?"),
+                    .child("Optimise pack"),
             )
             .child(
                 div()
                     .text_size(px(13.))
                     .text_color(rgb(theme_color(MUTED)))
-                    .child(if count == 1 {
-                        "Optimise 1 texture dictionary. The original will be backed up.".into()
-                    } else {
-                        format!(
-                            "Optimise {count} texture dictionaries. Originals will be backed up."
-                        )
+                    .child(match count {
+                        0 => "Add a YTD or YDR file to optimise this pack.".to_owned(),
+                        1 => "1 file · Original backed up · No upscaling".to_owned(),
+                        _ => format!("{count} files · Originals backed up · No upscaling"),
                     }),
             )
-            .child(self.texture_options(cx))
-            .child(button("batch-generate-mips",
-                if self.textures.texture_batch_mips { "check" } else { "refresh" },
-                if self.textures.texture_batch_mips { "Generate mipmaps: On" } else { "Generate mipmaps: Off" })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.textures.texture_batch_mips = !this.textures.texture_batch_mips;
-                    cx.notify();
-                })))
-            .when(self.textures.texture_batch_mips, |panel| panel.child(
-                div().text_size(px(12.)).text_color(rgb(theme_color(MUTED)))
-                    .child("Targets 9 levels or more after resizing. Each level halves both dimensions. Small textures or limited space can yield fewer.")
-            ))
-
-            .when(!valid, |panel| {
-                panel.child("Enter a percentage from 0 to 99.")
-            })
+            .child(presets)
+            .child(sliders)
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme_color(MUTED)))
+                    .child("Map types use texture names. Unknown names use the main settings."),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(icon("check").text_color(rgb(theme_color(ACCENT))))
+                    .child("Missing mipmaps generated automatically"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme_color(MUTED)))
+                    .child("DXT1 removes alpha from specular and normal maps."),
+            )
             .child(
                 div()
                     .flex()
@@ -118,18 +276,15 @@ impl Editor {
                         .h(px(34.))
                         .px_3()
                         .rounded_md()
-                        .when(
-                            enabled,
-                            |control| {
-                                control.on_click(cx.listener(|this, _, _, cx| {
-                                    let result = this.optimise_all_ytds();
-                                    if result.is_ok() {
-                                        this.dialogs.menu = None;
-                                    }
-                                    this.report(result, cx);
-                                }))
-                            },
-                        )
+                        .when(enabled, |control| {
+                            control.on_click(cx.listener(|this, _, _, cx| {
+                                let result = this.optimise_pack();
+                                if result.is_ok() {
+                                    this.dialogs.menu = None;
+                                }
+                                this.report(result, cx);
+                            }))
+                        })
                         .when(!enabled, |control| control.opacity(0.5)),
                     ),
             )
@@ -141,64 +296,13 @@ impl Editor {
         wide: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        use crate::visual::Visual;
         use vweapons_core::TextureCompression::{Dxt1, Dxt5, Keep};
         let info = &v.plan.info;
         let max = info.max_halves();
         let step = v.halves;
         let (w, h) = info.size_at(step);
         let ready = !v.pending && v.error.is_none();
-        let bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
-        let measured = bounds.clone();
-        let slider = div()
-            .id("resize-slider")
-            .w_full()
-            .h(px(32.))
-            .cursor_pointer()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    if let Some(Visual::Compare(v)) = &mut this.visual {
-                        v.drag = Some(bounds.get());
-                        this.slide_resize(event.position.x, cx);
-                        cx.stop_propagation();
-                    }
-                }),
-            )
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |b, _, window, _| {
-                        measured.set(b);
-                        let travel = b.size.width - px(16.);
-                        if travel <= px(0.) {
-                            return;
-                        }
-                        let origin = b.origin + point(px(8.), b.size.height / 2.);
-                        let at = |i: u8| travel * (i as f32 / max as f32);
-                        for (width, color) in [(travel, LINE), (at(step), ACCENT)] {
-                            window.paint_quad(fill(
-                                Bounds {
-                                    origin: origin - point(px(0.), px(2.)),
-                                    size: size(width, px(4.)),
-                                },
-                                rgb(theme_color(color)),
-                            ));
-                        }
-                        for i in 0..=max {
-                            let r = px(if i == step { 8. } else { 3. });
-                            window.paint_quad(fill(
-                                Bounds {
-                                    origin: origin + point(at(i) - r, -r),
-                                    size: size(r * 2., r * 2.),
-                                },
-                                rgb(theme_color(if i <= step { ACCENT } else { MUTED })),
-                            ));
-                        }
-                    },
-                )
-                .size_full(),
-            );
+        let slider = Self::resolution_slider("resize-slider", None, step, max, cx);
         let frame = |label: String, data: &std::sync::Arc<RenderImage>, show: bool| {
             div()
                 .flex()
@@ -241,7 +345,7 @@ impl Editor {
                                 .text_color(rgb(theme_color(ACCENT)))
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(Visual::Compare(v)) = &mut this.visual {
+                            if let Some(crate::visual::Visual::Compare(v)) = &mut this.visual {
                                 v.compression = mode;
                                 this.refresh_resize(cx);
                             }

@@ -28,7 +28,53 @@ pub enum TextureCompression {
     Dxt5,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextureLimits {
+    pub main: u16,
+    pub specular: u16,
+    pub normal: u16,
+}
+
+impl Default for TextureLimits {
+    fn default() -> Self {
+        Self {
+            main: 1024,
+            specular: 128,
+            normal: 128,
+        }
+    }
+}
+
+impl TextureLimits {
+    fn target(self, name: &str) -> (u16, texpresso::Format) {
+        let lower = name.to_ascii_lowercase();
+        let stem = lower.strip_suffix(".dds").unwrap_or(&lower);
+        for token in stem.rsplit(|c: char| !c.is_ascii_alphanumeric()) {
+            match token {
+                "s" | "sp" | "spec" | "specular" | "specmap" | "specularmap" => {
+                    return (self.specular, texpresso::Format::Bc1);
+                }
+                "n" | "nm" | "nrm" | "norm" | "normal" | "normalmap" | "bump" | "bumpmap" => {
+                    return (self.normal, texpresso::Format::Bc1);
+                }
+                "d" | "diff" | "diffuse" | "albedo" | "basecolor" => break,
+                _ => {}
+            }
+        }
+        (self.main, texpresso::Format::Bc3)
+    }
+}
+
 impl TextureInfo {
+    fn halves_to_fit(&self, limit: u16) -> u8 {
+        let limit = limit.max(1);
+        let mut halves = 0;
+        while self.width.max(self.height) >> halves > limit {
+            halves += 1;
+        }
+        halves
+    }
+
     pub fn max_halves(&self) -> u8 {
         self.width.max(self.height).max(1).ilog2() as u8
     }
@@ -234,32 +280,8 @@ impl Resource {
         if size >= gfx.len() || gfx[end..].iter().any(|&b| b != 0) {
             return Ok(());
         }
-        let flags = (u32::from_le_bytes(read(&self.header, 12)?) & 0xf0000000)
-            | (1 << 17)
-            | (size.ilog2() - 13);
-        ensure!(
-            ydr::page_size(flags) == size as u64,
-            "Invalid graphics page size"
-        );
-        let pages = u64::from_le_bytes(read(&self.data, 8)?);
-        if pages != 0 {
-            let Some(pos) = pages
-                .checked_sub(0x5000_0000)
-                .filter(|&p| p >= 64 && p + 16 <= self.system as u64)
-            else {
-                return Ok(());
-            };
-            let pos = pos as usize;
-            let count = usize::from(self.data[pos + 8]) + usize::from(self.data[pos + 9]);
-            if pos + 16 + 8 * count > self.system
-                || self.data[pos + 9] == 0
-                || ranges
-                    .iter()
-                    .any(|&(_, _, offset)| (offset..offset + 0x90).contains(&(pos + 9)))
-            {
-                return Ok(());
-            }
-            self.data[pos + 9] = 1;
+        if !self.set_graphics_page(size)? {
+            return Ok(());
         }
         let mut cursor = 0usize;
         for (start, len, offset) in ranges {
@@ -276,9 +298,42 @@ impl Resource {
         }
         self.data.truncate(self.system + size);
         self.data[self.system + cursor..].fill(0);
-        self.header[12..16].copy_from_slice(&flags.to_le_bytes());
         Ok(())
     }
+
+    fn set_graphics_page(&mut self, size: usize) -> Result<bool> {
+        let flags = (u32::from_le_bytes(read(&self.header, 12)?) & 0xf0000000)
+            | (1 << 17)
+            | (size.ilog2() - 13);
+        ensure!(
+            ydr::page_size(flags) == size as u64,
+            "Invalid graphics page size"
+        );
+        let pages = u64::from_le_bytes(read(&self.data, 8)?);
+        if pages != 0 {
+            let Some(pos) = pages
+                .checked_sub(0x5000_0000)
+                .filter(|&p| p >= 64 && p + 16 <= self.system as u64)
+            else {
+                return Ok(false);
+            };
+            let pos = pos as usize;
+            let count = usize::from(self.data[pos + 8]) + usize::from(self.data[pos + 9]);
+            if pos + 16 + 8 * count > self.system
+                || self.data[pos + 9] == 0
+                || self
+                    .textures
+                    .iter()
+                    .any(|t| (t.offset..t.offset + 0x90).contains(&(pos + 9)))
+            {
+                return Ok(false);
+            }
+            self.data[pos + 9] = 1;
+        }
+        self.header[12..16].copy_from_slice(&flags.to_le_bytes());
+        Ok(true)
+    }
+
     fn signature(&self) -> u64 {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut hash = DefaultHasher::new();
@@ -672,6 +727,123 @@ impl Resource {
         Ok(())
     }
 
+    fn optimise_pack_texture(&mut self, index: usize, limits: TextureLimits) -> Result<bool> {
+        use texpresso::Format;
+        let t = &self.textures[index];
+        let info = &t.info;
+        let (limit, codec) = limits.target(&info.name);
+        let halves = info.halves_to_fit(limit);
+        let (width, height) = info.size_at(halves);
+        ensure!(
+            t.depth == 1 && info.width > 0 && info.height > 0,
+            "Invalid 2D texture"
+        );
+        // Legacy BC mip chains end at the last complete 4x4 block.
+        let levels = (width.min(height).ilog2() as u8).saturating_sub(1).max(1);
+        let same_format = block_format(&info.format) == Some(codec);
+        if same_format && halves == 0 && info.levels >= levels {
+            return Ok(false);
+        }
+        let old_len = t.storage_len();
+        self.ensure_exclusive_storage(t, old_len)?;
+        let old_start = self.system + t.graphics;
+        let (mut w, mut h) = (width as usize, height as usize);
+        let stride = u16::try_from(codec.compressed_size(w, h).div_ceil(h))?;
+        let mut output = Vec::new();
+        let mut src = old_start;
+        let mut rgba = Vec::new();
+        // Start at the closest authored level. Only decode when a conversion
+        // or a missing level actually requires pixels.
+        let source = block_format(&info.format);
+        let first = if source.is_some() {
+            halves.min(info.levels.saturating_sub(1))
+        } else {
+            0
+        };
+        if let Some(from) = source {
+            for level in 0..first {
+                let (x, y) = info.size_at(level);
+                src += from.compressed_size(x as usize, y as usize);
+            }
+        }
+        if source.is_none() {
+            rgba = self.decode(index, usize::MAX)?.pixels;
+        }
+        for level in first..halves + levels {
+            let (x, y) = info.size_at(level);
+            (w, h) = (x as usize, y as usize);
+            if let Some(from) = source
+                && level < info.levels.max(1)
+            {
+                let len = from.compressed_size(w, h);
+                ensure!(src + len <= old_start + old_len, "Incomplete mip chain");
+                let bytes = &self.data[src..src + len];
+                src += len;
+                if same_format && level >= halves {
+                    output.extend_from_slice(bytes);
+                }
+                if (!same_format && level >= halves)
+                    || (level + 1 >= info.levels && level + 1 < halves + levels)
+                {
+                    ensure!(w * h <= 16_777_216, "Texture exceeds 16 megapixels");
+                    rgba.resize(w * h * 4, 0);
+                    from.decompress(bytes, w, h, &mut rgba);
+                }
+            }
+            if level >= halves && !(same_format && level < info.levels.max(1)) {
+                if codec == Format::Bc1 {
+                    for pixel in rgba.as_chunks_mut::<4>().0 {
+                        pixel[3] = 255;
+                    }
+                }
+                let start = output.len();
+                output.resize(start + codec.compressed_size(w, h), 0);
+                codec.compress(
+                    &rgba,
+                    w,
+                    h,
+                    texpresso::Params::default(),
+                    &mut output[start..],
+                );
+            }
+            if level + 1 < halves + levels && (source.is_none() || level + 1 >= info.levels) {
+                rgba = halve_rgba(&rgba, w, h);
+            }
+        }
+
+        let offset = t.offset;
+        // Never borrow neighbouring bytes from an embedded mesh. Relocate growing
+        // surfaces to the end of the graphics block and update their pointers.
+        let dst = if output.len() <= old_len {
+            t.graphics
+        } else {
+            let dst = (self.data.len() - self.system).next_multiple_of(128);
+            let end = self.system + dst + output.len();
+            ensure!(
+                end <= 256 * 1024 * 1024,
+                "Optimised resource exceeds 256 MiB"
+            );
+            self.data.resize(end, 0);
+            dst
+        };
+        self.data[old_start..old_start + old_len].fill(0);
+        let start = self.system + dst;
+        self.data[start..start + output.len()].copy_from_slice(&output);
+        self.textures[index].graphics = dst;
+        self.data[offset + 0x70..offset + 0x78]
+            .copy_from_slice(&(0x6000_0000u64 + dst as u64).to_le_bytes());
+        self.data[offset + 0x50..offset + 0x52].copy_from_slice(&width.to_le_bytes());
+        self.data[offset + 0x52..offset + 0x54].copy_from_slice(&height.to_le_bytes());
+        self.data[offset + 0x56..offset + 0x58].copy_from_slice(&stride.to_le_bytes());
+        self.data[offset + 0x58..offset + 0x5c].copy_from_slice(if codec == Format::Bc1 {
+            b"DXT1"
+        } else {
+            b"DXT5"
+        });
+        self.data[offset + 0x5d] = levels;
+        Ok(true)
+    }
+
     fn optimise(
         &mut self,
         index: usize,
@@ -918,7 +1090,6 @@ impl WeaponPackProject {
         compression: TextureCompression,
         reduction: u8,
     ) -> Result<(bool, usize)> {
-        const MIN_MIP_LEVELS: u8 = 9;
         asset_name(asset)?;
         ensure!(self.assets.contains(asset), "Asset is not in this project");
         ensure!(
@@ -944,6 +1115,7 @@ impl WeaponPackProject {
                 false,
             )?;
         }
+        const MIN_MIP_LEVELS: u8 = 9;
         let mut below_target = 0;
         for index in 0..resource.textures.len() {
             let texture = &resource.textures[index];
@@ -961,6 +1133,44 @@ impl WeaponPackProject {
             Self::write_texture_asset(folder, asset, resource)?;
         }
         Ok((changed, below_target))
+    }
+
+    pub fn optimise_pack_asset(
+        &self,
+        folder: &Path,
+        asset: &str,
+        limits: TextureLimits,
+    ) -> Result<bool> {
+        asset_name(asset)?;
+        ensure!(self.assets.contains(asset), "Asset is not in this project");
+        let mut resource = Resource::load(&folder.join("assets").join(asset))?;
+        let original_len = resource.data.len();
+        let mut changed = false;
+        for index in 0..resource.textures.len() {
+            changed |= resource
+                .optimise_pack_texture(index, limits)
+                .with_context(|| {
+                    format!("Cannot optimise {}", resource.textures[index].info.name)
+                })?;
+        }
+        if changed {
+            if resource.data.len() > original_len {
+                let size = (resource.data.len() - resource.system)
+                    .max(8192)
+                    .next_power_of_two();
+                ensure!(
+                    size + resource.system <= 256 * 1024 * 1024,
+                    "Graphics page exceeds resource limit"
+                );
+                ensure!(
+                    resource.set_graphics_page(size)?,
+                    "Invalid graphics page table"
+                );
+                resource.data.resize(resource.system + size, 0);
+            }
+            Self::write_texture_asset(folder, asset, resource)?;
+        }
+        Ok(changed)
     }
 
     pub fn generate_texture_mips(
@@ -1341,6 +1551,57 @@ mod tests {
     }
 
     #[test]
+    fn weapon_preset_generates_mips_for_all_roles() -> Result<()> {
+        for (name, size, format, levels) in [
+            ("pistol", 1024, b"DXT5", 9),
+            ("pistol_s", 128, b"DXT1", 6),
+            ("pistol_n", 128, b"DXT1", 6),
+        ] {
+            let mut r = single_level_fixture();
+            r.textures[0].info.name = name.into();
+            assert!(r.optimise_pack_texture(0, TextureLimits::default())?);
+            assert_eq!(u16::from_le_bytes(read(&r.data, 0x50)?), size);
+            assert_eq!(u16::from_le_bytes(read(&r.data, 0x52)?), size);
+            assert_eq!(&r.data[0x58..0x5c], format);
+            assert_eq!(r.data[0x5d], levels);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pack_limits_match_roles_and_never_enlarge() {
+        let limits = TextureLimits {
+            normal: 256,
+            ..Default::default()
+        };
+        for (name, width, expected) in [
+            ("w_pi_pistol", 4096, 1024),
+            ("pistol_S.dds", 4096, 128),
+            ("pistol_specular_01", 2048, 128),
+            ("pistol_N", 4096, 256),
+            ("pistol-normal", 1024, 256),
+            ("pistol_bump", 128, 128),
+            ("pistol_diff", 512, 512),
+        ] {
+            let info = TextureInfo {
+                name: name.into(),
+                width,
+                height: width / 2,
+                index: 0,
+                levels: 1,
+                can_reduce: false,
+                can_convert: false,
+                can_generate_mips: false,
+                format: String::new(),
+            };
+            assert_eq!(
+                info.size_at(info.halves_to_fit(limits.target(name).0)),
+                (expected, expected / 2)
+            );
+        }
+    }
+
+    #[test]
     fn single_level_batch_resizes_and_compacts() -> Result<()> {
         let mut r = single_level_fixture();
         assert!(r.optimise(0, TextureCompression::Keep, 50, true)?);
@@ -1466,6 +1727,63 @@ mod tests {
             let mut writer = DeflateEncoder::new(header, Compression::fast());
             writer.write_all(&data)?;
             let original = writer.finish()?;
+            fs::write(&path, &original)?;
+
+            let limits = TextureLimits {
+                main: 8,
+                ..Default::default()
+            };
+            assert!(project.optimise_pack_asset(folder.path(), asset, limits)?);
+            let saved = project.textures(folder.path(), asset)?;
+            assert_eq!(
+                (saved[0].width, saved[0].height, saved[0].format.as_str()),
+                (8, 8, "DXT5")
+            );
+            assert!(!project.optimise_pack_asset(folder.path(), asset, limits)?);
+            assert_eq!(
+                fs::read(folder.path().join(".texture-backups").join(asset))?,
+                original
+            );
+            fs::write(&path, &original)?;
+
+            for (name, source, target) in [
+                ("diffuse", b"DXT1", "DXT5"),
+                ("gun_s", b"DXT5", "DXT1"),
+                ("gun_n", b"DXT5", "DXT1"),
+                ("diffuse", b"DXT5", "DXT5"),
+            ] {
+                data[0x1d0..0x1d8].fill(0);
+                data[0x1d0..0x1d0 + name.len()].copy_from_slice(name.as_bytes());
+                data[0x178..0x17c].copy_from_slice(source);
+                data[0x176] = if source == b"DXT1" { 8 } else { 16 };
+                data[0x17d] = 1;
+                let mut writer = DeflateEncoder::new(original[..16].to_vec(), Compression::fast());
+                writer.write_all(&data)?;
+                fs::write(&path, writer.finish()?)?;
+                assert!(project.optimise_pack_asset(
+                    folder.path(),
+                    asset,
+                    TextureLimits::default()
+                )?);
+                let loaded = Resource::load(&path)?;
+                let t = &loaded.textures[0];
+                assert_eq!(
+                    (
+                        t.info.width,
+                        t.info.height,
+                        t.info.levels,
+                        t.info.format.as_str()
+                    ),
+                    (16, 16, 3, target)
+                );
+                assert!(loaded.system + t.graphics + t.storage_len() <= loaded.data.len());
+                assert_eq!(loaded.thumbnail(0)?.width, 16);
+                assert!(!project.optimise_pack_asset(
+                    folder.path(),
+                    asset,
+                    TextureLimits::default()
+                )?);
+            }
             fs::write(&path, &original)?;
 
             let (original_image, preview) =

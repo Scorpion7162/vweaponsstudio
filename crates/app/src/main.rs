@@ -129,7 +129,8 @@ fn parse_reduction(value: &str) -> Option<u8> {
 struct TextureState {
     texture_asset: Option<String>,
     texture_compression: vweapons_core::TextureCompression,
-    texture_batch_mips: bool,
+    limits: vweapons_core::TextureLimits,
+    limit_drag: Option<(usize, Bounds<Pixels>)>,
     texture_reduction: String,
     batch_options_open: bool,
     texture_entries: Vec<vweapons_core::TextureInfo>,
@@ -987,43 +988,31 @@ impl Editor {
         })
     }
 
-    fn ytd_assets(&self) -> impl Iterator<Item = &String> {
+    fn pack_texture_assets(&self) -> impl Iterator<Item = &String> {
         self.project
             .iter()
             .flat_map(|(_, p)| &p.assets)
             .filter(|asset| {
-                Path::new(asset)
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("ytd"))
+                Path::new(asset).extension().is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("ytd") || ext.eq_ignore_ascii_case("ydr")
+                })
             })
     }
 
-    fn optimise_all_ytds(&mut self) -> Result<()> {
+    fn optimise_pack(&mut self) -> Result<()> {
         ensure!(!self.busy, "Wait for the current project operation");
         let (folder, project) = self.project.clone().context("Open a project first")?;
-        let files: Vec<_> = self.ytd_assets().cloned().collect();
-        ensure!(!files.is_empty(), "This project has no YTD files");
-        let reduction = parse_reduction(&self.textures.texture_reduction)
-            .context("Enter a reduction between 0 and 99 percent in the texture settings")?;
-        let compression = self.textures.texture_compression;
-        let generate_mips = self.textures.texture_batch_mips;
+        let files: Vec<_> = self.pack_texture_assets().cloned().collect();
+        ensure!(!files.is_empty(), "This project has no YTD or YDR files");
+        let limits = self.textures.limits;
         self.textures.texture_asset = None;
         self.textures.texture_entries.clear();
-        self.status = format!("Optimising {} YTD files...", files.len());
+        self.status = format!("Optimising {} pack files...", files.len());
         self.job = Some(Box::new(move || {
             let mut updated = 0;
             let mut unchanged = 0;
             let mut errors = Vec::new();
-            let mut below_target = 0;
-            let optimise = |asset: &str| {
-                if generate_mips {
-                    project.optimise_ytd_with_mips(&folder, asset, compression, reduction)
-                } else {
-                    project
-                        .optimise_texture_asset(&folder, asset, None, compression, reduction)
-                        .map(|result| (result.is_some(), 0))
-                }
-            };
+            let optimise = |asset: &str| project.optimise_pack_asset(&folder, asset, limits);
             let unique_names = files
                 .iter()
                 .map(|asset| asset.to_ascii_lowercase())
@@ -1072,21 +1061,17 @@ impl Editor {
             for (index, result) in results {
                 let asset = &files[index];
                 match result {
-                    Ok((changed, shortfall)) => {
+                    Ok(changed) => {
                         updated += usize::from(changed);
                         unchanged += usize::from(!changed);
-                        below_target += shortfall;
                     }
                     Err(error) => errors.push(format!("{asset}: {error:#}")),
                 }
             }
             let mut summary = format!(
-                "YTD optimisation: {updated} updated, {unchanged} unchanged, {} failed",
+                "Pack optimisation: {updated} updated, {unchanged} unchanged, {} failed",
                 errors.len()
             );
-            if generate_mips {
-                summary.push_str(&format!(" | {below_target} textures below 9 mip levels"));
-            }
             if let Some(first) = errors.first() {
                 summary.push_str(&format!(" | {first}"));
             }

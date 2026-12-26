@@ -180,6 +180,14 @@ impl Field {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExportProfile {
+    pub path: PathBuf,
+    pub zip: bool,
+    pub inventory: bool,
+    pub names: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,12 +238,4 @@ mod tests {
         assert_eq!(prefs.author, "Example");
         Ok(())
     }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ExportProfile {
-    pub path: PathBuf,
-    pub zip: bool,
-    pub inventory: bool,
-    pub names: bool,
 }

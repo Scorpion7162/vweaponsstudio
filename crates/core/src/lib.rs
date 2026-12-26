@@ -7,7 +7,7 @@ mod resource;
 mod textures;
 mod xml;
 mod ydr;
-pub use textures::{ResizeSession, TextureCompression, TextureInfo, TextureResize};
+pub use textures::{ResizeSession, TextureCompression, TextureInfo, TextureLimits, TextureResize};
 
 use anyhow::{Context, Result, ensure};
 pub use builder::{Archetype, BaseWeapon};
